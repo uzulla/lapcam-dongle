@@ -3,6 +3,7 @@
 //   OBD-II (CAN)        -> UDP broadcast (JSON), see obd_task.cpp
 // The RaceBox / Wi-Fi / BLE config part is esp32-racebox's main.cpp without its display and SD log.
 
+#include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -442,14 +443,18 @@ static int onGapEvent(ble_gap_event* ev, void*) {
 }
 
 // ---------------------------------------------------------------------------
-// BLE peripheral: config service. Advertised for CONFIG_DONGLE_CONFIG_WINDOW_S
-// seconds after boot; a client that connects within the window may stay until it
-// disconnects. Both characteristics need an encrypted link (Just Works pairing,
-// no bonding), so the password is not sent in the clear.
-//   status (read):  JSON, see statusJson()
-//   wifi   (write): "<ssid>\t<password>", saved to NVS and applied at once
+// BLE peripheral: the service the phone page (web/index.html, Web Bluetooth) and tools/ble-config.py
+// talk to. Always advertised; one client at a time. Like m5camera-ble-wifi it is not encrypted or
+// paired (pairing without stored bonds asks the phone again on every connection, and browsers
+// handle that poorly), so anyone within BLE range can read the values and set the Wi-Fi network.
+//   status  (read):   JSON, see statusJson()
+//   wifi    (write):  "<ssid>\t<password>", saved to NVS and applied at once
+//   live    (notify): what goes out over UDP, thinned out, plus the console's answers. Each
+//                     notification is [kind][index | 0x80 on the last chunk][bytes]; kind is
+//                     'o' obd, 'r' racebox, 's' status (JSON) or 'l' (one line of console output)
+//   command (write):  one console command line (see handleCommand), answered on `live` as 'l'
 
-// 9b3c0001-4e5f-4a2b-8c6d-2f1e0a7b5c3d and ...0002 / ...0003
+// 9b3c0001-4e5f-4a2b-8c6d-2f1e0a7b5c3d and ...0002 - ...0005
 static constexpr ble_uuid128_t kConfigService = uuid128(
     {0x9B, 0x3C, 0x00, 0x01, 0x4E, 0x5F, 0x4A, 0x2B, 0x8C, 0x6D, 0x2F, 0x1E, 0x0A, 0x7B, 0x5C, 0x3D});
 static constexpr ble_uuid128_t kConfigStatus = uuid128(
@@ -457,8 +462,59 @@ static constexpr ble_uuid128_t kConfigStatus = uuid128(
 static constexpr ble_uuid128_t kConfigWifi = uuid128(
     {0x9B, 0x3C, 0x00, 0x03, 0x4E, 0x5F, 0x4A, 0x2B, 0x8C, 0x6D, 0x2F, 0x1E, 0x0A, 0x7B, 0x5C, 0x3D});
 
-static std::atomic<bool> configWindowOpen{true};
+static constexpr ble_uuid128_t kConfigLive = uuid128(
+    {0x9B, 0x3C, 0x00, 0x04, 0x4E, 0x5F, 0x4A, 0x2B, 0x8C, 0x6D, 0x2F, 0x1E, 0x0A, 0x7B, 0x5C, 0x3D});
+static constexpr ble_uuid128_t kConfigCommand = uuid128(
+    {0x9B, 0x3C, 0x00, 0x05, 0x4E, 0x5F, 0x4A, 0x2B, 0x8C, 0x6D, 0x2F, 0x1E, 0x0A, 0x7B, 0x5C, 0x3D});
+
 static std::atomic<uint16_t> configConnHandle{BLE_HS_CONN_HANDLE_NONE};
+static uint16_t liveHandle;
+static std::atomic<bool> liveSubscribed{false};
+
+static void handleCommand(char* line);
+
+void app::bleLive(char kind, const char* buf, size_t len) {
+  if (!liveSubscribed) return;
+  const uint16_t conn = configConnHandle;
+  if (conn == BLE_HS_CONN_HANDLE_NONE) return;
+  // The phone is for watching, not logging: a few a second is enough, and the radio is shared
+  // with the RaceBox link and Wi-Fi.
+  static int64_t lastObd = 0, lastRacebox = 0;
+  const int64_t now = esp_timer_get_time();
+  if (kind == 'o') {
+    if (now - lastObd < 200000) return;
+    lastObd = now;
+  } else if (kind == 'r') {
+    if (now - lastRacebox < 500000) return;
+    lastRacebox = now;
+  }
+  const size_t room = ble_att_mtu(conn) - 3 - 2;  // ATT header, then our two bytes
+  uint8_t chunk[2 + 244];
+  const size_t per = room < 244 ? room : 244;
+  for (size_t off = 0, index = 0; off < len || index == 0; index++) {
+    const size_t n = len - off < per ? len - off : per;
+    chunk[0] = kind;
+    chunk[1] = (index & 0x7F) | (off + n >= len ? 0x80 : 0);
+    memcpy(chunk + 2, buf + off, n);
+    os_mbuf* om = ble_hs_mbuf_from_flat(chunk, 2 + n);
+    // No buffer or a full queue: the rest of this message is dropped (the page discards a message with a gap).
+    if (!om || ble_gatts_notify_custom(conn, liveHandle, om) != 0) return;
+    off += n;
+  }
+}
+
+// Console output: to the serial console, and to the phone as one line.
+void app::reply(const char* fmt, ...) {
+  char line[200];
+  va_list args;
+  va_start(args, fmt);
+  const int n = vsnprintf(line, sizeof(line), fmt, args);
+  va_end(args);
+  if (n <= 0) return;
+  const size_t len = static_cast<size_t>(n) < sizeof(line) ? n : sizeof(line) - 1;
+  printf("%s\n", line);
+  bleLive('l', line, len);
+}
 
 // {"racebox":"connected","racebox_device":"RaceBox Mini 1254301304","obd":"running",
 //  "wifi_ssid":"...","wifi_connected":true,"ip":"192.168.11.38"}
@@ -485,6 +541,17 @@ static size_t statusJson(char* buf, size_t size) {
 }
 
 static int onConfigAccess(uint16_t, uint16_t, ble_gatt_access_ctxt* ctxt, void*) {
+  if (ctxt->op == BLE_GATT_ACCESS_OP_WRITE_CHR && ble_uuid_cmp(ctxt->chr->uuid, &kConfigCommand.u) == 0) {
+    char line[200];
+    uint16_t len = 0;
+    if (ble_hs_mbuf_to_flat(ctxt->om, line, sizeof(line) - 1, &len) != 0) {
+      return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+    }
+    while (len && (line[len - 1] == '\n' || line[len - 1] == '\r')) len--;
+    line[len] = '\0';
+    handleCommand(line);
+    return 0;
+  }
   if (ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR) {
     char json[400];
     const size_t n = statusJson(json, sizeof(json));
@@ -512,12 +579,13 @@ static int onConfigAccess(uint16_t, uint16_t, ble_gatt_access_ctxt* ctxt, void*)
 }
 
 static const ble_gatt_chr_def kConfigChrs[] = {
-    {.uuid = &kConfigStatus.u,
+    {.uuid = &kConfigStatus.u, .access_cb = onConfigAccess, .flags = BLE_GATT_CHR_F_READ},
+    {.uuid = &kConfigWifi.u, .access_cb = onConfigAccess, .flags = BLE_GATT_CHR_F_WRITE},
+    {.uuid = &kConfigLive.u,
      .access_cb = onConfigAccess,
-     .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_READ_ENC},
-    {.uuid = &kConfigWifi.u,
-     .access_cb = onConfigAccess,
-     .flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_ENC},
+     .flags = BLE_GATT_CHR_F_NOTIFY,
+     .val_handle = &liveHandle},
+    {.uuid = &kConfigCommand.u, .access_cb = onConfigAccess, .flags = BLE_GATT_CHR_F_WRITE},
     {},
 };
 
@@ -529,9 +597,7 @@ static const ble_gatt_svc_def kConfigSvcs[] = {
 static int onConfigGapEvent(ble_gap_event* ev, void*);
 
 static void startConfigAdvertising() {
-  if (!configWindowOpen || configConnHandle != BLE_HS_CONN_HANDLE_NONE || ble_gap_adv_active()) {
-    return;
-  }
+  if (configConnHandle != BLE_HS_CONN_HANDLE_NONE || ble_gap_adv_active()) return;
   ble_hs_adv_fields adv = {};
   adv.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
   adv.uuids128 = &kConfigService;
@@ -554,33 +620,24 @@ static void startConfigAdvertising() {
   if (rc != 0) ESP_LOGE(TAG, "Config advertising failed: %d", rc);
 }
 
-static void closeConfigWindow(void*) {
-  configWindowOpen = false;
-  ble_gap_adv_stop();
-  ESP_LOGI(TAG, "Config window closed%s",
-           configConnHandle != BLE_HS_CONN_HANDLE_NONE ? " (client stays until it disconnects)" : "");
-}
-
 static int onConfigGapEvent(ble_gap_event* ev, void*) {
   switch (ev->type) {
     case BLE_GAP_EVENT_CONNECT:
       if (ev->connect.status == 0) {
         configConnHandle = ev->connect.conn_handle;
         ESP_LOGI(TAG, "Config client connected");
-        // Ask the client to pair right away; macOS does not start pairing on its
-        // own when a read fails with "insufficient encryption".
-        ble_gap_security_initiate(ev->connect.conn_handle);
       } else {
         startConfigAdvertising();
       }
       break;
     case BLE_GAP_EVENT_DISCONNECT:
       configConnHandle = BLE_HS_CONN_HANDLE_NONE;
+      liveSubscribed = false;
       ESP_LOGI(TAG, "Config client disconnected, reason=0x%x", ev->disconnect.reason);
       startConfigAdvertising();
       break;
-    case BLE_GAP_EVENT_ENC_CHANGE:
-      ESP_LOGI(TAG, "Config link encryption: %s", ev->enc_change.status == 0 ? "on" : "failed");
+    case BLE_GAP_EVENT_SUBSCRIBE:
+      if (ev->subscribe.attr_handle == liveHandle) liveSubscribed = ev->subscribe.cur_notify;
       break;
     default:
       break;
@@ -611,7 +668,7 @@ static void initBle() {
   ESP_ERROR_CHECK(nimble_port_init());
   ble_hs_cfg.sync_cb = onBleSync;
   ble_hs_cfg.reset_cb = onBleReset;
-  // Encrypted link for the config service without stored bonds (Just Works).
+  // No pairing of our own; if a phone asks for it anyway: Just Works, nothing stored.
   ble_hs_cfg.sm_io_cap = BLE_SM_IO_CAP_NO_IO;
   ble_hs_cfg.sm_bonding = 0;
   ble_hs_cfg.sm_mitm = 0;
@@ -644,7 +701,9 @@ static void handlePacket() {
   static char json[racebox::kMaxUdpPayload + 1];
   const racebox::JsonMeta meta{targetName, strncmp(targetName, "RaceBox Micro", 13) == 0, seq++};
   const size_t n = racebox::toJson(d, meta, json, sizeof(json));
-  if (n) app::sendUdp(CONFIG_DONGLE_RACEBOX_UDP_PORT, json, n);
+  if (!n) return;
+  app::sendUdp(CONFIG_DONGLE_RACEBOX_UDP_PORT, json, n);
+  app::bleLive('r', json, n);
 }
 
 static void sendStatus() {
@@ -678,6 +737,7 @@ static void sendStatus() {
       (unsigned long)obd.timeouts, (unsigned long)obd.messages, obd.battMv);
   if (n <= 0 || static_cast<size_t>(n) >= sizeof(json)) return;
   app::sendUdp(CONFIG_DONGLE_RACEBOX_UDP_PORT, json, n);
+  app::bleLive('s', json, n);
   ESP_LOGI(TAG, "%s", json);
 }
 
@@ -718,42 +778,42 @@ static void handleCommand(char* line) {
     char* ssid = line + 9;
     char* tab = strchr(ssid, '\t');
     if (!tab || tab == ssid) {
-      printf("ERR usage: wifi-set<TAB>ssid<TAB>password\n");
+      app::reply("ERR usage: wifi-set<TAB>ssid<TAB>password");
       return;
     }
     *tab = '\0';
     if (const char* err = saveWifiCredentials(ssid, tab + 1)) {
-      printf("ERR %s\n", err);
+      app::reply("ERR %s", err);
       return;
     }
-    printf("OK wifi saved\n");
+    app::reply("OK wifi saved");
     applyWifiConfig();
   } else if (strcmp(line, "wifi-clear") == 0) {
     clearWifiCredentials();
-    printf("OK wifi cleared\n");
+    app::reply("OK wifi cleared");
     applyWifiConfig();
   } else if (strcmp(line, "ble-disconnect") == 0) {
     if (bleState == BleState::Connected) {
       disconnect();
-      printf("OK ble disconnecting\n");
+      app::reply("OK ble disconnecting");
     } else {
-      printf("ERR ble not connected\n");
+      app::reply("ERR ble not connected");
     }
   } else if (strcmp(line, "car-list") == 0) {
     app::carList();
-    printf("OK\n");
+    app::reply("OK");
   } else if (strncmp(line, "car-set ", 8) == 0 || strcmp(line, "car-clear") == 0) {
     const char* name = line[4] == 's' ? line + 8 : "";
     if (const char* err = line[4] == 's' && !name[0] ? "usage: car-set <name>" : app::carSet(name)) {
-      printf("ERR %s\n", err);
+      app::reply("ERR %s", err);
     } else {
-      printf("OK car %s\n", name[0] ? name : "(none)");
+      app::reply("OK car %s", name[0] ? name : "(none)");
     }
   } else if (strcmp(line, "can-survey") == 0) {
     app::canSurvey();
-    printf("OK survey started\n");
+    app::reply("OK survey started");
   } else if (line[0]) {
-    printf("ERR unknown command\n");
+    app::reply("ERR unknown command");
   }
 }
 
@@ -822,11 +882,6 @@ extern "C" void app_main() {
   initWifi();
   initBle();
   app::obdStart();
-
-  const esp_timer_create_args_t window = {.callback = closeConfigWindow, .name = "config_window"};
-  esp_timer_handle_t windowTimer;
-  ESP_ERROR_CHECK(esp_timer_create(&window, &windowTimer));
-  ESP_ERROR_CHECK(esp_timer_start_once(windowTimer, CONFIG_DONGLE_CONFIG_WINDOW_S * 1000000LL));
 
   xTaskCreate(dataTask, "data", 6144, nullptr, 10, nullptr);
   xTaskCreate(consoleTask, "console", 4096, nullptr, 2, nullptr);

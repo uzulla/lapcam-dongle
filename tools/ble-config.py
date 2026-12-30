@@ -3,13 +3,12 @@
 # requires-python = ">=3.9"
 # dependencies = ["bleak"]
 # ///
-"""Talk to the ESP32's BLE config service (advertised for 60 s after boot).
+"""Talk to the dongle's BLE service from a PC (the phone page web/index.html uses the same service).
 
     uv run tools/ble-config.py status      # RaceBox link, OBD state, Wi-Fi SSID, connected?, IP
     uv run tools/ble-config.py wifi-set    # prompts for SSID and password, saved to NVS
 
-The link is encrypted (Just Works pairing, nothing stored): the device asks
-the OS to pair as soon as it connects.
+The link is not encrypted: the password crosses the air in the clear, within BLE range.
 """
 import argparse
 import asyncio
@@ -26,7 +25,7 @@ WIFI = "9b3c0003-4e5f-4a2b-8c6d-2f1e0a7b5c3d"
 
 
 async def find(name, timeout):
-    print(f"scanning for up to {timeout:.0f} s (power-cycle the ESP32 if its 60 s window has passed)...",
+    print(f"scanning for up to {timeout:.0f} s...",
           file=sys.stderr)
     found = {}
 

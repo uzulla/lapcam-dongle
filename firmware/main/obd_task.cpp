@@ -279,10 +279,11 @@ static void runSurvey() {
     const SurveyEntry& e = survey[i];
     char hex[3 * 8 + 1] = "";
     for (int k = 0; k < e.len; k++) snprintf(hex + 3 * k, 4, " %02X", e.data[k]);
-    printf("SURVEY id=%0*lX hz=%.1f len=%d data=%s\n", e.ext ? 8 : 3, static_cast<unsigned long>(e.id),
-           e.count * 1000.0 / kSurveyMs, e.len, hex);
+    app::reply("SURVEY id=%0*lX hz=%.1f len=%d data=%s", e.ext ? 8 : 3, static_cast<unsigned long>(e.id),
+               e.count * 1000.0 / kSurveyMs, e.len, hex);
+    vTaskDelay(pdMS_TO_TICKS(20));  // let the BLE notifications drain
   }
-  printf("SURVEY done bitrate=%lu ids=%u more_ids=%lu frames=%lu bus_errors=%lu\n",
+  app::reply("SURVEY done bitrate=%lu ids=%u more_ids=%lu frames=%lu bus_errors=%lu",
          static_cast<unsigned long>(bitrate), static_cast<unsigned>(surveyCount),
          static_cast<unsigned long>(surveyDropped), static_cast<unsigned long>(canFrames - frames0),
          static_cast<unsigned long>(busErrors - errors0));
@@ -315,6 +316,7 @@ static void follow(const obd::Profile& p) {
       const size_t n = decoder.toJson(now, seq++, battMv, json, sizeof(json));
       if (n) {
         app::sendUdp(CONFIG_DONGLE_OBD_UDP_PORT, json, n);
+        app::bleLive('o', json, n);
         messages++;
       }
       setState(app::ObdState::Running);
@@ -378,6 +380,7 @@ static bool poll() {
       const size_t n = engine.toJson(now, seq++, CONFIG_DONGLE_CAN_BITRATE, battMv, json, sizeof(json));
       if (n) {
         app::sendUdp(CONFIG_DONGLE_OBD_UDP_PORT, json, n);
+        app::bleLive('o', json, n);
         messages++;
       }
     }
@@ -475,7 +478,7 @@ const char* app::carSet(const char* name) {
 
 void app::carList() {
   for (size_t i = 0; i < obd::kProfileCount; i++) {
-    printf("CAR %s\t%s\t%lu bit/s\t%u values\n", obd::kProfiles[i].name, obd::kProfiles[i].title,
+    app::reply("CAR %s\t%s\t%lu bit/s\t%u values", obd::kProfiles[i].name, obd::kProfiles[i].title,
            static_cast<unsigned long>(obd::kProfiles[i].bitrate), static_cast<unsigned>(obd::kProfiles[i].count));
   }
 }

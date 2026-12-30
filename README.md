@@ -14,6 +14,9 @@ RaceBox Mini --BLE--------┘
 | RaceBox | 5005 | `type: "racebox"` (GPS・速度・G・ジャイロ、最大 25 件/秒) と `type: "status"` (1 秒ごと)。[esp32-racebox-bridge](https://github.com/uzulla/esp32-racebox-bridge) と同じ形式なので、lapcam 側は今の設定のまま受けられる |
 | 車 | 5006 | `type: "obd"` (回転数・アクセル開度・ブレーキなど)。取り方は車ごとに 2 通り ([車ごとの違い](#車ごとの違い)) |
 
+**スマホで様子を見られる**: Android の Chrome か iPhone の Bluefy で https://uzulla.github.io/lapcam-dongle/ を開くと、
+BLE で繋いで、取れている値 (車・RaceBox)・状態の表示、車種の選択、Wi-Fi の登録ができる ([スマホのページ](#スマホのページ-web-bluetooth))。
+
 RaceBox / Wi-Fi / BLE 設定の部分は esp32-racebox-bridge から持ってきたもの (表示と SD ログは無い)。
 
 ## 状態
@@ -21,6 +24,8 @@ RaceBox / Wi-Fi / BLE 設定の部分は esp32-racebox-bridge から持ってき
 - 実機 (WiCAN OBD v3.00) で起動し、RaceBox Mini に BLE で繋がって 25 件/秒を受けるところまで確認済み
 - **車に繋いで試していない** (OBD-II のポーリングも、NC のプロファイルも)。確認できているのはホスト上のユニットテスト (ECU やフレームを模したもの) と、車に繋がない時の状態 (`no_answer` / `listening`) だけ
 - Wi-Fi に繋いで UDP が lapcam に届くところも未確認
+- スマホのページは、機体側の BLE (通知・コマンド) を PC から確かめ、ページは機体なしのデモ表示 (`?demo`) で確かめたところまで。
+  **スマホのブラウザから実機に繋ぐところは未確認**
 - **エンジンを切った車に挿しっぱなしにしない**。省電力 (電圧を見て眠る) をまだ入れていないので、Wi-Fi と BLE が動き続けてバッテリーを減らす
 
 ## 車ごとの違い
@@ -68,6 +73,41 @@ mise run can:survey            # 3 秒聞いて、流れている CAN ID と頻�
 
 `can:survey` で何も出なければその車はポーリングで取る。ポーリングで ECU が見つかると、対応している PID の一覧 (01〜60 のビット列) が
 ログに出る。
+
+## スマホのページ (Web Bluetooth)
+
+`web/index.html` 1 枚。作りは [m5camera-ble-wifi](https://github.com/uzulla/m5camera-ble-wifi) のページと同じ。
+
+- **状態**: RaceBox との接続、車の値が取れているか、Wi-Fi と IP、電源電圧
+- **車**: 回転数・車速・アクセル・スロットル・ブレーキと、届いているその他の値すべて (1 秒に 5 回)
+- **RaceBox**: 測位、速度、位置、G、ジャイロ (1 秒に 2 回)
+- **車種**: プロファイルの選択、流れている CAN の調査 (`can-survey` の結果を表で)
+- **Wi-Fi**: 接続先の登録
+
+| 端末 | ブラウザ | |
+|---|---|---|
+| Android | Chrome | ページを開くだけ |
+| iPhone / iPad | Bluefy (App Store の、Web Bluetooth 対応のブラウザアプリ) | Bluefy でページを開く |
+| iPhone / iPad | Safari、Chrome など | 動かない (iOS のブラウザは Web Bluetooth を実装していない) |
+
+Web Bluetooth は HTTPS のページでしか動かないので、GitHub Pages (`gh-pages` ブランチに `web/` の中身) で公開している。
+ページを変えたら `main` に push した後で `mise run web:publish` (`git subtree push --prefix web origin gh-pages`)。
+ページに入っているのは UUID と UI だけで、機体への接続はスマホの BLE で行う。`?demo` を付けて開くと、機体なしでそれらしい値を流して画面を確かめられる。
+
+### BLE のサービス
+
+広告名は `Lapcam-Dongle-XXXX`、サービスは `9b3c0001-4e5f-4a2b-8c6d-2f1e0a7b5c3d`。常に広告していて、同時に繋げるのは 1 台。
+
+| 特性 | UUID | |
+|---|---|---|
+| status | `9b3c0002-…` | read: `{"racebox":"connected","racebox_device":"…","obd":"running","wifi_ssid":"…","wifi_connected":true,"ip":"…"}` |
+| wifi | `9b3c0003-…` | write: `<ssid>\t<password>`。NVS に保存してすぐ繋ぎ直す |
+| live | `9b3c0004-…` | notify: UDP に流しているものを間引いたものと、コマンドの返事。1 つの通知は `[種類][番号 \| 最後なら 0x80][中身]` で、種類は `o` (obd)・`r` (racebox)・`s` (status) が JSON、`l` がコンソールの 1 行。MTU に入らないものは番号順の複数の通知に分かれる |
+| command | `9b3c0005-…` | write: コンソールのコマンド 1 行 (`car-list`、`car-set <名前>`、`car-clear`、`can-survey` など)。返事は live の `l` |
+
+**暗号化もペアリングもしていない** (m5camera-ble-wifi と同じ)。BLE の届く範囲にいる人は、値を読むことも Wi-Fi の接続先を書き換えることもでき、
+Wi-Fi のパスフレーズは登録の時に平文で飛ぶ。esp32-racebox-bridge は「起動後 60 秒だけ・暗号化あり」だったが、走行中にスマホからいつでも繋げることを優先して変えた
+(ペアリングを保存しない暗号化は、繋ぐたびにスマホが確認を出し、ブラウザからは扱いにくい)。
 
 ## OBD-II のポーリングのデータグラム
 
@@ -120,7 +160,8 @@ mise run fw:flash      # ビルドして書き込む
 mise run fw:log        # シリアルコンソールを 10 秒
 mise run wifi:set      # Wi-Fi の SSID とパスワードを USB 経由で保存 (NVS。ソースにもイメージにも入らない)
 mise run car:set mazda-nc   # 車種プロファイルを選ぶ (上の「車ごとの違い」)
-mise run ble:status    # 起動後 60 秒の間、BLE で状態を読む (RaceBox / OBD / Wi-Fi)
+mise run ble:status    # PC から BLE で状態を読む (RaceBox / OBD / Wi-Fi)
+mise run web:publish   # スマホのページ (web/) を GitHub Pages に公開する
 mise run fw:ap         # 自前の AP (LAPCAMDG-XXXXXX) の SSID とパスワード。ビルドごとに変わる
 ```
 

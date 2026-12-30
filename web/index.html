@@ -1,0 +1,435 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>lapcam-dongle BLE Client page</title>
+<style>
+  :root { --fg: #1c1c1e; --bg: #f5f5f7; --card: #fff; --line: #d9d9de; --accent: #0a66c2; --warn: #b3261e; --ok: #1b7f3a; --muted: #6e6e73; --track: #e6e6ea; }
+  @media (prefers-color-scheme: dark) {
+    :root { --fg: #f2f2f7; --bg: #121214; --card: #1e1e22; --line: #3a3a40; --accent: #5aa9ff; --warn: #ff6b60; --ok: #4cc26a; --muted: #9a9aa2; --track: #2c2c32; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 16px; font: 16px/1.5 system-ui, -apple-system, "Hiragino Sans", sans-serif; color: var(--fg); background: var(--bg); }
+  header { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
+  h1 { font-size: 20px; margin: 0; }
+  h2 { font-size: 15px; margin: 0 0 8px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: .04em; }
+  section { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px; margin-bottom: 12px; }
+  button { font: inherit; padding: 8px 14px; border-radius: 8px; border: 1px solid var(--line); background: var(--card); color: var(--fg); cursor: pointer; }
+  button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+  button:disabled { opacity: .45; cursor: default; }
+  input, select { font: inherit; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); color: var(--fg); width: 100%; }
+  label { display: block; font-size: 13px; color: var(--muted); margin: 8px 0 2px; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 8px; }
+  .head h2 { margin: 0; }
+  .kv { display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px; font-size: 15px; }
+  .kv b { color: var(--muted); font-weight: 500; }
+  .ok { color: var(--ok); } .warn { color: var(--warn); } .muted { color: var(--muted); }
+  .num { font-variant-numeric: tabular-nums; }
+  .big { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 10px; }
+  .big div { border: 1px solid var(--line); border-radius: 10px; padding: 8px 12px; }
+  .big b { display: block; font-size: 13px; color: var(--muted); font-weight: 500; }
+  .big span { font-size: 34px; font-weight: 600; line-height: 1.15; font-variant-numeric: tabular-nums; }
+  .big small { font-size: 14px; color: var(--muted); margin-left: 4px; }
+  .bars { display: grid; grid-template-columns: max-content 1fr 4.5em; gap: 8px 10px; align-items: center; margin-bottom: 10px; font-size: 15px; }
+  .bars b { color: var(--muted); font-weight: 500; }
+  .bars i { display: block; height: 14px; border-radius: 7px; background: var(--track); overflow: hidden; }
+  .bars i u { display: block; height: 100%; width: 0; background: var(--accent); }
+  .bars span { text-align: right; font-variant-numeric: tabular-nums; }
+  .stale { opacity: .4; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
+  th, td { text-align: left; padding: 3px 8px 3px 0; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  th { color: var(--muted); font-weight: 500; }
+  td.data { font-family: ui-monospace, Menlo, monospace; }
+  .scroll { overflow-x: auto; }
+  pre#log { font-size: 12px; max-height: 160px; overflow: auto; margin: 0; white-space: pre-wrap; color: var(--muted); }
+  #unsupported { display: none; }
+</style>
+</head>
+<body>
+<header>
+  <h1>lapcam-dongle</h1>
+  <button id="connect" class="primary">接続</button>
+  <button id="disconnect" disabled>切断</button>
+  <span id="connstate" class="muted">未接続</span>
+</header>
+
+<section id="unsupported">
+  <p class="warn">このブラウザは Web Bluetooth に対応していません。Android の Chrome か、iPhone / iPad の Bluefy で、HTTPS のページとして開いてください（iOS の Safari は非対応です）。</p>
+</section>
+
+<section>
+  <h2>状態</h2>
+  <div class="kv" id="status_kv"><b>—</b><span class="muted">接続すると表示します</span></div>
+</section>
+
+<section>
+  <div class="head">
+    <h2>車</h2>
+    <span id="car_msg" class="muted num"></span>
+  </div>
+  <div id="car_body" class="stale">
+    <div class="big">
+      <div><b>回転数</b><span id="v_rpm">—</span><small>rpm</small></div>
+      <div><b>車速</b><span id="v_speed_kmh">—</span><small>km/h</small></div>
+    </div>
+    <div class="bars">
+      <b>アクセル</b><i><u id="b_pedal_pct"></u></i><span id="v_pedal_pct">—</span>
+      <b>スロットル</b><i><u id="b_throttle_pct"></u></i><span id="v_throttle_pct">—</span>
+      <b>ブレーキ</b><i><u id="b_brake_pct"></u></i><span id="v_brake_pct">—</span>
+    </div>
+    <div class="kv num" id="car_kv"></div>
+  </div>
+</section>
+
+<section>
+  <div class="head">
+    <h2>RaceBox</h2>
+    <span id="rb_msg" class="muted num"></span>
+  </div>
+  <div class="kv num stale" id="rb_kv"><b>—</b><span class="muted">—</span></div>
+</section>
+
+<section>
+  <h2>車種</h2>
+  <p class="muted" style="margin:0 0 8px;font-size:14px">車種を選ぶと、車が自分で流している CAN フレームを聞くだけで値を取ります（送信しません）。選ばなければ OBD-II の問い合わせで取ります。</p>
+  <div class="row">
+    <select id="car_sel" style="flex:1;min-width:12em"><option value="">（なし: OBD-II の問い合わせ）</option></select>
+    <button id="car_set" class="primary" disabled>設定</button>
+  </div>
+  <div class="row" style="margin-top:10px">
+    <button id="survey" disabled>流れている CAN を調べる（3 秒）</button>
+    <span id="survey_msg" class="muted"></span>
+  </div>
+  <div class="scroll"><table id="survey_tbl" hidden>
+    <thead><tr><th>ID</th><th>回/秒</th><th>長さ</th><th>最新のデータ</th></tr></thead>
+    <tbody></tbody>
+  </table></div>
+</section>
+
+<section>
+  <h2>Wi-Fi 接続先（NVS）</h2>
+  <label for="ssid">SSID</label>
+  <input id="ssid" autocapitalize="off" autocomplete="off" placeholder="lapcam と同じネットワーク">
+  <label for="pass">パスフレーズ（なしなら空）</label>
+  <input id="pass" type="password" autocapitalize="off" autocomplete="off">
+  <div class="row" style="margin-top:10px">
+    <button id="setwifi" class="primary" disabled>保存して接続</button>
+    <span id="wifi_msg" class="muted"></span>
+  </div>
+</section>
+
+<section>
+  <h2>ログ</h2>
+  <pre id="log"></pre>
+</section>
+
+<script>
+'use strict';
+const SVC     = '9b3c0001-4e5f-4a2b-8c6d-2f1e0a7b5c3d';
+const STATUS  = '9b3c0002-4e5f-4a2b-8c6d-2f1e0a7b5c3d';
+const WIFI    = '9b3c0003-4e5f-4a2b-8c6d-2f1e0a7b5c3d';
+const LIVE    = '9b3c0004-4e5f-4a2b-8c6d-2f1e0a7b5c3d';
+const COMMAND = '9b3c0005-4e5f-4a2b-8c6d-2f1e0a7b5c3d';
+
+const $ = id => document.getElementById(id);
+const enc = new TextEncoder(), dec = new TextDecoder();
+const demo = new URLSearchParams(location.search).has('demo');   // 機体なしで画面を確かめる（?demo）
+let device = null, ch = {};
+let carAt = 0, rbAt = 0, statusCar = null;
+
+function log(msg) {
+  const t = new Date().toLocaleTimeString();
+  $('log').textContent = `${t} ${msg}\n` + $('log').textContent.slice(0, 20000);
+}
+function esc(s) { return String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
+
+function setConnected(on) {
+  for (const id of ['disconnect', 'car_set', 'survey', 'setwifi']) $(id).disabled = !on;
+  $('connect').disabled = on;
+  $('connstate').textContent = on ? `接続中: ${device ? device.name : 'demo'}` : '未接続';
+  $('connstate').className = on ? 'ok' : 'muted';
+}
+
+if (!navigator.bluetooth && !demo) {
+  $('unsupported').style.display = 'block';
+  $('connect').disabled = true;
+}
+
+// ---- 接続 ----
+// GATT の操作は 1 つずつ（重なると "GATT operation already in progress" になる）
+let gattQueue = Promise.resolve();
+function gatt(fn) {
+  const p = gattQueue.then(fn);
+  gattQueue = p.catch(() => {});
+  return p;
+}
+
+$('connect').onclick = async () => {
+  try {
+    device = await navigator.bluetooth.requestDevice({ filters: [{ namePrefix: 'Lapcam-Dongle' }, { services: [SVC] }], optionalServices: [SVC] });
+    device.addEventListener('gattserverdisconnected', () => { log('切断されました'); setConnected(false); ch = {}; });
+    log(`接続中: ${device.name}`);
+    const server = await device.gatt.connect();
+    const svc = await server.getPrimaryService(SVC);
+    for (const [k, u] of Object.entries({ status: STATUS, wifi: WIFI, live: LIVE, command: COMMAND })) ch[k] = await svc.getCharacteristic(u);
+    ch.live.addEventListener('characteristicvaluechanged', ev => onLive(ev.target.value));
+    await ch.live.startNotifications();
+    setConnected(true);
+    log('接続しました');
+    await command('car-list');
+  } catch (e) {
+    log(`接続失敗: ${e.message}`);
+  }
+};
+$('disconnect').onclick = () => device?.gatt?.disconnect();
+
+function command(line) {
+  if (demo) return demoCommand(line);
+  return gatt(() => ch.command.writeValueWithResponse(enc.encode(line)));
+}
+
+// ---- 通知の組み立て ----
+// 1 つの通知は [種類][番号 | 最後なら 0x80][中身]。種類ごとに番号順に繋ぎ、抜けがあればそのメッセージは捨てる
+const parts = {};
+function onLive(v) {
+  const kind = String.fromCharCode(v.getUint8(0));
+  const index = v.getUint8(1) & 0x7F, last = v.getUint8(1) & 0x80;
+  const p = parts[kind] || (parts[kind] = { next: 0, chunks: [] });
+  if (index !== p.next) { p.next = 0; p.chunks = []; if (index !== 0) return; }
+  p.chunks.push(new Uint8Array(v.buffer.slice(v.byteOffset + 2, v.byteOffset + v.byteLength)));
+  p.next = index + 1;
+  if (!last) return;
+  const total = new Uint8Array(p.chunks.reduce((n, c) => n + c.length, 0));
+  let off = 0;
+  for (const c of p.chunks) { total.set(c, off); off += c.length; }
+  p.next = 0; p.chunks = [];
+  onMessage(kind, dec.decode(total));
+}
+
+function onMessage(kind, text) {
+  if (kind === 'l') return onLine(text);
+  let j;
+  try { j = JSON.parse(text); } catch (e) { log(`壊れた JSON (${kind}): ${text.slice(0, 60)}`); return; }
+  if (kind === 'o') showCar(j);
+  else if (kind === 'r') showRacebox(j);
+  else if (kind === 's') showStatus(j);
+}
+
+// ---- 状態 ----
+const OBD_STATES = {
+  listening: ['待機中（車からの値がまだありません）', 'muted'],
+  wrong_bitrate: ['ビットレートが合いません（送信を止めています）', 'warn'],
+  no_answer: ['ECU の応答なし（未接続か、イグニッション OFF）', 'warn'],
+  running: ['取得中', 'ok'],
+};
+function showStatus(s) {
+  const rb = s.ble === 'connected' ? `<span class="ok">接続中</span> <span class="muted">${esc(s.device)}</span>`
+           : s.ble === 'connecting' ? `<span class="warn">接続中…</span> <span class="muted">${esc(s.device)}</span>`
+           : '<span class="warn">探しています…</span>';
+  const o = s.obd || {};
+  const [ot, oc] = OBD_STATES[o.state] || [o.state, 'muted'];
+  const car = o.car ? `車種 ${esc(o.car)}（聞くだけ）` : 'OBD-II の問い合わせ';
+  const wifi = !s.wifi_configured ? '<span class="warn">未設定</span>'
+             : s.ip && s.ip !== '0.0.0.0' ? `<span class="ok">${esc(s.ip)}</span> <span class="muted">${s.wifi_rssi} dBm</span>`
+             : '<span class="warn">接続中…</span>';
+  const up = Math.floor(s.uptime_ms / 1000);
+  const rows = [
+    ['RaceBox', rb + ` <span class="muted">${s.data_packets} 件</span>`],
+    ['車', `<span class="${oc}">${esc(ot)}</span> <span class="muted">${car}</span>`],
+    ['CAN', `<span class="muted">フレーム ${o.can_frames}　エラー ${o.bus_errors}　送信 ${o.messages} 件</span>`],
+    ['Wi-Fi', wifi + (s.udp_errors ? ` <span class="warn">UDP エラー ${s.udp_errors}</span>` : '')],
+    ['電源電圧', o.batt_mv >= 0 ? `${(o.batt_mv / 1000).toFixed(1)} V` : '—'],
+    ['稼働', `${Math.floor(up / 3600)}h${String(Math.floor(up / 60) % 60).padStart(2, '0')}m${String(up % 60).padStart(2, '0')}s`],
+    ['空きヒープ', `${Math.round(s.free_heap / 1024)} KiB`],
+  ];
+  $('status_kv').innerHTML = rows.map(([k, v]) => `<b>${k}</b><span class="num">${v}</span>`).join('');
+  if (statusCar !== o.car) {   // 機体側の車種を選択欄に映す（変わった時だけ。選んでいる途中を邪魔しない）
+    statusCar = o.car;
+    $('car_sel').value = o.car || '';
+  }
+}
+
+// ---- 車 ----
+// 大きく出すものとバーで出すもの以外は、届いたメンバーをそのまま一覧にする（車種や取り方で増減する）
+const CAR_LABELS = {
+  steer_raw: ['舵角（生の値）', ''], wheel_fl_kmh: ['車輪 前左', 'km/h'], wheel_fr_kmh: ['車輪 前右', 'km/h'],
+  wheel_rl_kmh: ['車輪 後左', 'km/h'], wheel_rr_kmh: ['車輪 後右', 'km/h'], load_pct: ['エンジン負荷', '%'],
+  coolant_c: ['水温', '°C'], intake_c: ['吸気温', '°C'], oil_c: ['油温', '°C'], map_kpa: ['吸気圧', 'kPa'],
+  maf_gps: ['吸入空気量', 'g/s'], timing_deg: ['点火時期', '°'], fuel_pct: ['燃料', '%'], baro_kpa: ['大気圧', 'kPa'],
+  ecu_v: ['ECU 電圧', 'V'], ambient_c: ['外気温', '°C'], batt_v: ['電源電圧', 'V'],
+};
+const CAR_BIG = ['rpm', 'speed_kmh'], CAR_BARS = ['pedal_pct', 'throttle_pct', 'brake_pct'];
+const CAR_META = ['type', 'seq', 'proto', 'car', 'ecu'];
+let carCount = 0, carRateAt = 0, carRate = 0;
+
+function showCar(j) {
+  const now = performance.now();
+  carAt = now;
+  carCount++;
+  if (now - carRateAt >= 2000) { carRate = carCount * 1000 / (now - carRateAt); carCount = 0; carRateAt = now; }
+  $('car_body').classList.remove('stale');
+  for (const k of CAR_BIG) $('v_' + k).textContent = k in j ? Math.round(j[k]) : '—';
+  for (const k of CAR_BARS) {
+    const has = k in j;
+    $('v_' + k).textContent = has ? `${j[k].toFixed(1)} %` : '—';
+    $('b_' + k).style.width = has ? `${Math.max(0, Math.min(100, j[k]))}%` : '0';
+  }
+  const rows = [];
+  for (const [k, v] of Object.entries(j)) {
+    if (CAR_META.includes(k) || CAR_BIG.includes(k) || CAR_BARS.includes(k)) continue;
+    const [label, unit] = CAR_LABELS[k] || [k, ''];
+    rows.push(`<b>${esc(label)}</b><span>${esc(v)} <span class="muted">${unit}</span></span>`);
+  }
+  $('car_kv').innerHTML = rows.join('');
+  $('car_msg').textContent = `${j.car ? j.car : 'ECU ' + j.ecu}　${j.proto}　${carRate ? carRate.toFixed(1) + ' 回/秒' : ''}`;
+}
+
+// ---- RaceBox ----
+function showRacebox(j) {
+  rbAt = performance.now();
+  $('rb_kv').classList.remove('stale');
+  const fix = j.fix_ok ? `<span class="ok">${j.fix}D</span>` : `<span class="warn">測位なし</span>`;
+  const g = j.g || {}, gy = j.gyro_dps || {};
+  const f = (v, n) => typeof v === 'number' ? v.toFixed(n) : '—';
+  const batt = j.battery ? ('percent' in j.battery ? `${j.battery.percent} %${j.battery.charging ? '（充電中）' : ''}` : `${j.battery.input_voltage} V`) : '—';
+  const rows = [
+    ['測位', `${fix} <span class="muted">衛星 ${j.sats}　精度 ${f(j.h_acc_m, 1)} m</span>`],
+    ['速度', `${f(j.speed_mps * 3.6, 1)} <span class="muted">km/h</span>`],
+    ['方位', j.heading_valid ? `${f(j.heading_deg, 0)}°` : '<span class="muted">—</span>'],
+    ['位置', j.latlon_valid ? `${f(j.lat, 6)}, ${f(j.lon, 6)}` : '<span class="muted">—</span>'],
+    ['G', `前後 ${f(g.x, 2)}　左右 ${f(g.y, 2)}　上下 ${f(g.z, 2)}`],
+    ['ジャイロ', `<span class="muted">${f(gy.x, 0)} / ${f(gy.y, 0)} / ${f(gy.z, 0)} °/s</span>`],
+    ['時刻', j.time ? esc(j.time.slice(11, 21)) + ' UTC' : '<span class="muted">—</span>'],
+    ['電池', batt],
+  ];
+  $('rb_kv').innerHTML = rows.map(([k, v]) => `<b>${k}</b><span>${v}</span>`).join('');
+  $('rb_msg').textContent = esc(j.device || '');
+}
+
+// 値が止まったら薄くする
+setInterval(() => {
+  const now = performance.now();
+  if (now - carAt > 1500) { $('car_body').classList.add('stale'); if (carAt) $('car_msg').textContent = '値が止まっています'; }
+  if (now - rbAt > 2500) { $('rb_kv').classList.add('stale'); if (rbAt) $('rb_msg').textContent = '値が止まっています'; }
+}, 500);
+
+// ---- コンソールの返事 ----
+let surveyRows = null;
+function onLine(line) {
+  if (line.startsWith('CAR ')) {
+    const [name, title] = line.slice(4).split('\t');
+    const sel = $('car_sel');
+    if (![...sel.options].some(o => o.value === name)) sel.add(new Option(`${title}（${name}）`, name));
+    if (statusCar === name) sel.value = name;
+    return;
+  }
+  if (line.startsWith('SURVEY id=')) {
+    const m = line.match(/^SURVEY id=(\S+) hz=(\S+) len=(\d+) data=(.*)$/);
+    if (m && surveyRows) surveyRows.push({ id: m[1], hz: parseFloat(m[2]), len: m[3], data: m[4].trim() });
+    return;
+  }
+  if (line.startsWith('SURVEY done')) {
+    const m = Object.fromEntries(line.slice(12).split(' ').map(kv => kv.split('=')));
+    const rows = (surveyRows || []).sort((a, b) => parseInt(a.id, 16) - parseInt(b.id, 16));
+    surveyRows = null;
+    $('survey').disabled = false;
+    $('survey_tbl').hidden = !rows.length;
+    $('survey_tbl').tBodies[0].innerHTML = rows.map(r => `<tr><td>${esc(r.id)}</td><td>${r.hz.toFixed(1)}</td><td>${esc(r.len)}</td><td class="data">${esc(r.data)}</td></tr>`).join('');
+    const extra = +m.more_ids ? `（ほかに ${m.more_ids} 種類は入り切らず）` : '';
+    $('survey_msg').textContent = rows.length ? `${rows.length} 種類の ID、${m.frames} フレーム${extra}`
+      : +m.bus_errors ? `フレームなし。バスエラー ${m.bus_errors}（ビットレート ${m.bitrate} が合っていない可能性）`
+      : '何も流れていません（車に繋がっていない、イグニッション OFF、または問い合わせないと出ない車）';
+    log(line);
+    return;
+  }
+  log(line);
+}
+
+$('car_set').onclick = async () => {
+  const name = $('car_sel').value;
+  try {
+    await command(name ? `car-set ${name}` : 'car-clear');
+  } catch (e) { log(`失敗: ${e.message}`); }
+};
+
+$('survey').onclick = async () => {
+  surveyRows = [];
+  $('survey').disabled = true;
+  $('survey_msg').textContent = '聞いています…';
+  try {
+    await command('can-survey');
+    setTimeout(() => { if (surveyRows) { surveyRows = null; $('survey').disabled = $('disconnect').disabled; $('survey_msg').textContent = '返事がありませんでした'; } }, 10000);
+  } catch (e) {
+    surveyRows = null; $('survey').disabled = false; $('survey_msg').textContent = `失敗: ${e.message}`;
+  }
+};
+
+// ---- Wi-Fi ----
+$('setwifi').onclick = async () => {
+  const ssid = $('ssid').value.trim(), pass = $('pass').value;
+  if (!ssid) { $('wifi_msg').textContent = 'SSID を入れてください'; return; }
+  if (/[\t\n]/.test(ssid + pass)) { $('wifi_msg').textContent = 'タブと改行は使えません'; return; }
+  $('setwifi').disabled = true;
+  try {
+    if (!demo) await gatt(() => ch.wifi.writeValueWithResponse(enc.encode(`${ssid}\t${pass}`)));
+    $('wifi_msg').textContent = `"${ssid}" を保存しました。繋がると上の「状態」に IP が出ます`;
+    log(`Wi-Fi "${ssid}" を保存`);
+  } catch (e) {
+    $('wifi_msg').textContent = `失敗: ${e.message}（SSID は 32 バイト、パスフレーズは 64 バイトまで）`;
+    log(`Wi-Fi の保存に失敗: ${e.message}`);
+  } finally {
+    $('setwifi').disabled = false;
+  }
+};
+
+// ---- デモ（?demo）: 機体の代わりに、それらしい値を同じ経路に流す ----
+function demoCommand(line) {
+  const say = (l, ms) => setTimeout(() => onMessage('l', l), ms);
+  if (line === 'car-list') { say('CAR mazda-nc\tMazda MX-5 / Roadster NC\t500000 bit/s\t13 values', 50); say('OK', 60); }
+  else if (line.startsWith('car-set ')) { demoCar = line.slice(8); say(`OK car ${demoCar}`, 50); }
+  else if (line === 'car-clear') { demoCar = ''; say('OK car (none)', 50); }
+  else if (line === 'can-survey') {
+    say('OK survey started', 50);
+    const ids = [['081', 100, 4, '00 EF FF 38'], ['085', 100, 8, '00 66 00 00 00 00 00 00'], ['201', 100, 8, '32 C8 00 00 57 44 5B FF'],
+                 ['215', 100, 8, '00 00 00 00 00 00 73 00'], ['240', 10, 8, '80 82 00 73 1E 00 00 00'], ['4B0', 100, 8, '57 44 57 60 57 30 57 44']];
+    ids.forEach(([id, hz, len, data], i) => say(`SURVEY id=${id} hz=${hz.toFixed(1)} len=${len} data= ${data}`, 3000 + i * 20));
+    say('SURVEY done bitrate=500000 ids=6 more_ids=0 frames=1530 bus_errors=0', 3200);
+  }
+  return Promise.resolve();
+}
+let demoCar = 'mazda-nc';
+if (demo) {
+  setConnected(true);
+  command('car-list');
+  const t0 = performance.now();
+  let seq = 0;
+  setInterval(() => {
+    const t = (performance.now() - t0) / 1000, w = 0.5 + 0.5 * Math.sin(t / 2);
+    const speed = 40 + 90 * w, brake = Math.max(0, -Math.cos(t / 2)) * 80;
+    const j = demoCar
+      ? { type: 'obd', seq: seq++, proto: 'can11/500', car: demoCar, rpm: Math.round(2000 + 4500 * w), speed_kmh: +speed.toFixed(1),
+          pedal_pct: +(Math.max(0, Math.cos(t / 2)) * 100).toFixed(1), throttle_pct: +(10 + Math.max(0, Math.cos(t / 2)) * 80).toFixed(1),
+          brake_pct: +brake.toFixed(1), steer_raw: Math.round(300 * Math.sin(t / 3)), wheel_fl_kmh: +speed.toFixed(1), wheel_fr_kmh: +(speed + 0.4).toFixed(1),
+          wheel_rl_kmh: +(speed - 0.2).toFixed(1), wheel_rr_kmh: +speed.toFixed(1), load_pct: 50.2, coolant_c: 90, intake_c: 25, batt_v: 14.1 }
+      : { type: 'obd', seq: seq++, proto: 'can11/500', ecu: '7E8', rpm: Math.round(2000 + 4500 * w), throttle_pct: +(10 + 80 * w).toFixed(1),
+          speed_kmh: Math.round(speed), load_pct: 50.2, coolant_c: 90, intake_c: 25, ecu_v: 13.85, batt_v: 14.1 };
+    onMessage('o', JSON.stringify(j));
+  }, 200);
+  setInterval(() => {
+    const t = (performance.now() - t0) / 1000;
+    onMessage('r', JSON.stringify({ type: 'racebox', device: 'RaceBox Mini 0123456789', time: new Date().toISOString(), fix: 3, fix_ok: true, sats: 11,
+      lat: 35.6812 + t * 1e-5, lon: 139.7671, latlon_valid: true, h_acc_m: 0.9, speed_mps: 25 + 10 * Math.sin(t / 2), heading_deg: (t * 10) % 360,
+      heading_valid: true, battery: { percent: 89, charging: false }, g: { x: 0.3 * Math.cos(t / 2), y: 0.8 * Math.sin(t / 3), z: 0.98 },
+      gyro_dps: { x: 0.2, y: -0.4, z: 12 * Math.sin(t / 3) } }));
+  }, 500);
+  setInterval(() => {
+    onMessage('s', JSON.stringify({ type: 'status', uptime_ms: Math.round(performance.now() - t0) + 754000, ble: 'connected', device: 'RaceBox Mini 0123456789',
+      data_packets: seq * 5, udp_errors: 0, wifi_configured: true, wifi_rssi: -58, ip: '192.168.11.38', free_heap: 66800,
+      obd: { state: 'running', car: demoCar, ecu: demoCar ? '0' : '7E8', can_frames: seq * 204, bus_errors: 0, messages: seq * 5, batt_mv: 14100 } }));
+  }, 1000);
+}
+</script>
+</body>
+</html>

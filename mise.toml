@@ -3,6 +3,7 @@
 #   mise run fw:flash     # build and flash
 #   mise run fw:log       # serial console for 10 s
 #   mise run wifi:set     # save the Wi-Fi network to the dongle over USB (prompts)
+# The phone page (web/index.html) is published with: mise run web:publish
 
 [env]
 BUILD_HOST = "{{ get_env(name='BUILD_HOST', default='wvx') }}"
@@ -91,8 +92,12 @@ run = """
 ssh $BUILD_HOST "python3 ~/lapcam-dongle/tools/serial-log.py $SERIAL_PORT 5 can-survey" | grep -a -o 'SURVEY .*'
 """
 
+[tasks."web:publish"]
+description = "Publish web/ (the phone page) to GitHub Pages; push main first"
+run = "tools/publish_pages.sh"
+
 [tasks."ble:status"]
-description = "Show RaceBox / OBD / Wi-Fi state over BLE (first 60 s after boot)"
+description = "Show RaceBox / OBD / Wi-Fi state over BLE"
 run = "uv run tools/ble-config.py status"
 
 [tasks."ble:wifi-set"]
