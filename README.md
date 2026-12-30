@@ -136,7 +136,14 @@ dongle は lapcam の [beacon](https://github.com/uzulla/lapcam/blob/main/docs/b
 - **映像の反転**: ページのボタンで `cam-image <IP> <vflip|hflip>=<true|false|toggle>` を dongle に送ると、dongle が lapcam の指令
   (UDP 47475) として送り、返事をページに渡す。返事が無ければ 0.7 秒おきに 3 回まで送り直す (同じ指令が 2 度効くことは無い)
 - 反転は**その場だけ**の変更。カメラ (prudynt) を再起動すると SD カードの設定に戻る。残したい時は lapcam の画面で変える
-- dongle が送るのはこの 1 種類の指令だけ
+- **今の画面を見る**: ページの「画面を見る」で `cam-shot <IP>` を送ると、dongle が lapcam の Web API にサインインして静止画
+  (`/api/snapshot.jpg`、1280×720、約 80 KB) を取り、受け取りながら 1/8 (160×90、グレー、約 14 KB) に縮めて、1 行ずつスマホに渡す
+  (BLE の live、種類 `p`)。2 秒ほどで出る。カメラがどこを向いているか、上下が合っているかを見るためのもの
+  - これには **lapcam のパスワード**が要る (ページの欄か `cam-pass<TAB>パスワード` で dongle の NVS に保存。`cam-pass-clear` で消す)。
+    見つける・反転するだけなら要らない
+  - パスワードはスマホから dongle へ BLE で送る。この BLE は暗号化していないので、Wi-Fi のパスフレーズと同じく、登録は人の居ない所で行う
+  - 縮小は ESP32-C3 の ROM に入っている JPEG デコーダ (TJpgDec) で行う。元の画像を溜める場所は要らない
+- dongle が lapcam に送るのは、反転の指令と、この静止画の取得 (サインインを含む) だけ
 
 ## スマホのページ (Web Bluetooth)
 
@@ -146,7 +153,7 @@ dongle は lapcam の [beacon](https://github.com/uzulla/lapcam/blob/main/docs/b
 - **車**: 回転数・車速と、アクセル・スロットル・噴射パルス幅・燃料流量のバー、届いているその他の値すべて (1 秒に 5 回)。バーの右端は噴射パルス幅が 20 ms、燃料流量が 50 L/h
 - **RaceBox**: 測位、速度、位置、G、ジャイロ (1 秒に 2 回)
 - **車種**: プロファイルの選択、流れている CAN の調査 (`can-survey` の結果を表で)
-- **lapcam (カメラ)**: 同じ Wi-Fi に居る lapcam の一覧 (名前、IP、配信の状態、電波) と、映像の上下・左右の反転
+- **lapcam (カメラ)**: 同じ Wi-Fi に居る lapcam の一覧 (名前、IP、配信の状態、電波)、今の画面 (小さい静止画)、映像の上下・左右の反転
 - **Wi-Fi**: 接続先の登録・削除・優先順位の並べ替え (8 件まで)、どれに繋がっているか
 
 | 端末 | ブラウザ | |

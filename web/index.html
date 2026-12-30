@@ -102,7 +102,14 @@
   <h2>lapcam（カメラ）</h2>
   <p class="muted" style="margin:0 0 8px;font-size:14px">dongle と同じ Wi-Fi に居る lapcam が、数秒ごとに出す知らせを拾って並べます。反転はその場だけの変更で、カメラを再起動すると SD カードの設定に戻ります。</p>
   <ul class="nets" id="cams"><li class="muted">まだ見つかっていません</li></ul>
-  <span id="cam_msg" class="muted"></span>
+  <canvas id="shot" width="160" height="90" hidden style="width:100%;image-rendering:pixelated;border-radius:8px;background:#000;margin-top:8px"></canvas>
+  <div id="cam_msg" class="muted" style="margin:6px 0"></div>
+  <label for="campass">lapcam のパスワード（「画面を見る」に必要。dongle に保存します）</label>
+  <input id="campass" type="password" autocapitalize="off" autocomplete="off">
+  <div class="row" style="margin-top:10px">
+    <button id="campass_set" disabled>保存</button>
+    <button id="campass_clear" disabled>消す</button>
+  </div>
 </section>
 
 <section>
@@ -162,7 +169,7 @@ function log(msg) {
 function esc(s) { return String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
 
 function setConnected(on) {
-  for (const id of ['disconnect', 'car_set', 'survey', 'setwifi', 'fuelreset']) $(id).disabled = !on;
+  for (const id of ['disconnect', 'car_set', 'survey', 'setwifi', 'fuelreset', 'campass_set', 'campass_clear']) $(id).disabled = !on;
   $('connect').disabled = on;
   $('connstate').textContent = on ? `接続中: ${device ? device.name : 'demo'}` : '未接続';
   $('connstate').className = on ? 'ok' : 'muted';
@@ -222,6 +229,7 @@ function onLive(v) {
   let off = 0;
   for (const c of p.chunks) { total.set(c, off); off += c.length; }
   p.next = 0; p.chunks = [];
+  if (kind === 'p') return onPicture(total);
   onMessage(kind, dec.decode(total));
 }
 
@@ -241,6 +249,33 @@ function onCamera(j) {
   }
 }
 
+// A still picture: one row a message (width, height, row as 16-bit little-endian, then grey pixels).
+let shotRows = 0;
+function onPicture(b) {
+  if (b.length < 6) return;
+  const v = new DataView(b.buffer, b.byteOffset, b.byteLength);
+  const w = v.getUint16(0, true), h = v.getUint16(2, true), y = v.getUint16(4, true);
+  if (!w || !h || y >= h || b.length < 6 + w) return;
+  const cv = $('shot');
+  if (cv.hidden || cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; cv.hidden = false; }
+  const ctx = cv.getContext('2d'), row = ctx.createImageData(w, 1);
+  for (let x = 0; x < w; x++) { const g = b[6 + x]; row.data.set([g, g, g, 255], x * 4); }
+  ctx.putImageData(row, 0, y);
+  shotRows++;
+  if (y === h - 1) $('cam_msg').textContent = `${new Date().toLocaleTimeString()} の画面（${w}×${h}${shotRows < h ? `、${h - shotRows} 行欠け` : ''}）`;
+}
+
+$('campass_set').onclick = async () => {
+  const pw = $('campass').value;
+  if (!pw) { $('cam_msg').textContent = 'パスワードを入れてください'; return; }
+  try { await command(`cam-pass\t${pw}`); $('campass').value = ''; }
+  catch (e) { $('cam_msg').textContent = `失敗: ${e.message}`; }
+};
+$('campass_clear').onclick = async () => {
+  try { await command('cam-pass-clear'); }
+  catch (e) { $('cam_msg').textContent = `失敗: ${e.message}`; }
+};
+
 function showCams() {
   const ul = $('cams');
   ul.innerHTML = '';
@@ -251,6 +286,16 @@ function showCams() {
     const stream = c.stream ? STREAM[c.stream.state] || c.stream.state : '';
     const flip = k => c.image && k in c.image ? (c.image[k] ? '：反転中' : '：そのまま') : '';
     li.innerHTML = `<span><b>${esc(c.host)}</b> <span class="muted">${esc(c.ip || '')}　${esc(stream)}${c.rssi_dbm != null ? '　' + c.rssi_dbm + ' dBm' : ''}${c.lapcam ? '　' + esc(c.lapcam) : ''}</span></span><span class="row"></span>`;
+    const look = document.createElement('button');
+    look.textContent = '画面を見る';
+    look.className = 'primary';
+    look.onclick = async () => {
+      $('cam_msg').textContent = `${c.host} の画面を取っています…`;
+      shotRows = 0;
+      try { await command(`cam-shot ${c.ip}`); }
+      catch (e) { $('cam_msg').textContent = `失敗: ${e.message}`; }
+    };
+    li.lastChild.appendChild(look);
     for (const [key, label] of [['vflip', '上下反転'], ['hflip', '左右反転']]) {
       const b = document.createElement('button');
       b.textContent = label + flip(key);
@@ -413,6 +458,15 @@ function showNets() {
 }
 
 function onLine(line) {
+  const CAM_LINES = {
+    'OK camera password saved': 'パスワードを保存しました', 'OK camera password cleared': 'パスワードを消しました',
+    'ERR no camera password saved': 'lapcam のパスワードが未登録です。下の欄で保存してください',
+    'ERR the camera refused the password': 'パスワードが違います', 'ERR too many wrong passwords; wait a minute': 'パスワード違いが続いたため、1 分待ってください',
+    'ERR cannot reach the camera': 'カメラに繋がりません', 'ERR the camera did not answer': 'カメラから返事がありません',
+    'ERR the camera has no picture now': 'カメラが今は画像を出せません', 'ERR busy with the last picture': '前の画像を取っている最中です',
+    'ERR the phone is not taking the picture': '画像を送りきれませんでした', 'ERR the picture was cut short': '画像が途中で切れました',
+  };
+  if (CAM_LINES[line]) $('cam_msg').textContent = CAM_LINES[line];
   if (line.startsWith('WIFI\t')) {
     const [, ssid, kind] = line.split('\t');
     netsNext.push({ ssid, open: kind === 'open' });
@@ -517,6 +571,20 @@ function demoCommand(line) {
     say('OK sent to the camera', 20);
     setTimeout(() => onMessage('c', JSON.stringify({ type: 'lapcam-command-result', v: 1, id: 'demo', host: 'lapcam-f7d5', cmd: 'image', ok: true, result: { image: { [key]: demoFlip[key] } } })), 200);
   }
+  else if (line.startsWith('cam-shot ')) {
+    // a made-up picture: sky, ground, a road narrowing upwards
+    for (let y = 0; y < 90; y++) setTimeout(() => {
+      const b = new Uint8Array(6 + 160);
+      new DataView(b.buffer).setUint16(0, 160, true); new DataView(b.buffer).setUint16(2, 90, true); new DataView(b.buffer).setUint16(4, y, true);
+      for (let x = 0; x < 160; x++) {
+        const half = y > 40 ? (y - 40) * 1.2 : 0;
+        b[6 + x] = y <= 40 ? 200 - y : Math.abs(x - 80) < half ? (Math.abs(x - 80) < 1.5 && y % 12 < 6 ? 230 : 70) : 120;
+      }
+      onPicture(b);
+      if (y === 89) say('OK picture 160x90', 5);
+    }, 100 + y * 15);
+  }
+  else if (line.startsWith('cam-pass')) say(line === 'cam-pass-clear' ? 'OK camera password cleared' : 'OK camera password saved', 30);
   else if (line === 'fuel-reset') { demoFuelT0 = demoT; say('OK fuel reset', 30); }
   else if (line === 'can-survey') {
     say('OK survey started', 50);

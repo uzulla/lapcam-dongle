@@ -1,7 +1,7 @@
 idf_component_register(
     SRCS "main.cpp" "obd_task.cpp" "lapcam_link.cpp"
     PRIV_REQUIRES racebox obd bt esp_wifi esp_netif esp_event esp_timer esp_pm nvs_flash lwip
-                  esp_driver_usb_serial_jtag esp_driver_twai esp_driver_gpio esp_adc)
+                  esp_http_client esp_rom esp_driver_usb_serial_jtag esp_driver_twai esp_driver_gpio esp_adc)
 # C++20 designated initializers leave unnamed members zeroed, which is intended
 # for the NimBLE/esp_timer/TWAI config structs.
 target_compile_options(${COMPONENT_LIB} PRIVATE -Wno-missing-field-initializers)

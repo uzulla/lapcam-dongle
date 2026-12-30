@@ -13,7 +13,7 @@ void sendUdp(uint16_t port, const char* buf, size_t len);
 // Sends a message to the phone page over BLE, if one is connected and listening. `kind`: 'o' obd,
 // 'r' racebox, 's' status (JSON, the same as the datagrams; obd and racebox are thinned out to a
 // few a second), 'l' one line of console output. Callable from any task.
-void bleLive(char kind, const char* buf, size_t len);
+bool bleLive(char kind, const char* buf, size_t len);
 // printf-style line to the serial console and to the phone page.
 void reply(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 
@@ -52,6 +52,10 @@ void fuelReset();
 // sends one a picture-flip command ("<ip> <vflip|hflip>=<true|false|toggle>").
 void lapcamStart();
 const char* camImage(const char* args);
+// The cameras' sign-in password, kept in NVS ("" forgets it), and a small still picture of what
+// a camera sees now, sent to the phone row by row (BLE live kind 'p').
+const char* camPassword(const char* password);
+const char* camShot(const char* ip);
 
 void obdStart();
 ObdStatus obdStatus();

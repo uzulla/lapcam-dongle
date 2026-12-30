@@ -646,19 +646,19 @@ static std::atomic<bool> liveSubscribed{false};
 
 static void handleCommand(char* line);
 
-void app::bleLive(char kind, const char* buf, size_t len) {
-  if (!liveSubscribed) return;
+bool app::bleLive(char kind, const char* buf, size_t len) {
+  if (!liveSubscribed) return false;
   const uint16_t conn = configConnHandle;
-  if (conn == BLE_HS_CONN_HANDLE_NONE) return;
+  if (conn == BLE_HS_CONN_HANDLE_NONE) return false;
   // The phone is for watching, not logging: a few a second is enough, and the radio is shared
   // with the RaceBox link and Wi-Fi.
   static int64_t lastObd = 0, lastRacebox = 0;
   const int64_t now = esp_timer_get_time();
   if (kind == 'o') {
-    if (now - lastObd < 200000) return;
+    if (now - lastObd < 200000) return false;
     lastObd = now;
   } else if (kind == 'r') {
-    if (now - lastRacebox < 500000) return;
+    if (now - lastRacebox < 500000) return false;
     lastRacebox = now;
   }
   const size_t room = ble_att_mtu(conn) - 3 - 2;  // ATT header, then our two bytes
@@ -671,9 +671,10 @@ void app::bleLive(char kind, const char* buf, size_t len) {
     memcpy(chunk + 2, buf + off, n);
     os_mbuf* om = ble_hs_mbuf_from_flat(chunk, 2 + n);
     // No buffer or a full queue: the rest of this message is dropped (the page discards a message with a gap).
-    if (!om || ble_gatts_notify_custom(conn, liveHandle, om) != 0) return;
+    if (!om || ble_gatts_notify_custom(conn, liveHandle, om) != 0) return false;
     off += n;
   }
+  return true;
 }
 
 // Console output: to the serial console, and to the phone as one line.
@@ -951,6 +952,8 @@ static void dataTask(void*) {
 //   car-clear                            no profile: OBD-II polling
 //   fuel-reset                           start the fuel used / distance totals from zero
 //   cam-image <ip> <vflip|hflip>=<true|false|toggle>   flip the picture of a lapcam camera
+//   cam-pass<TAB><password> / cam-pass-clear          the cameras' sign-in password (NVS)
+//   cam-shot <ip>                                      a small still picture, to the phone
 //   can-survey                           list the CAN ids on the bus (listens for 3 s)
 
 static void handleCommand(char* line) {
@@ -1012,6 +1015,15 @@ static void handleCommand(char* line) {
     } else {
       app::reply("OK sent to the camera");
     }
+  } else if (strncmp(line, "cam-pass\t", 9) == 0 || strcmp(line, "cam-pass-clear") == 0) {
+    const bool clear = line[8] == '-';
+    if (const char* err = app::camPassword(clear ? "" : line + 9)) {
+      app::reply("ERR %s", err);
+    } else {
+      app::reply(clear ? "OK camera password cleared" : "OK camera password saved");
+    }
+  } else if (strncmp(line, "cam-shot ", 9) == 0) {
+    if (const char* err = app::camShot(line + 9)) app::reply("ERR %s", err);
   } else if (strcmp(line, "fuel-reset") == 0) {
     app::fuelReset();
     app::reply("OK fuel reset");
