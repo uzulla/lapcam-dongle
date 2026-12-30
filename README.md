@@ -173,19 +173,6 @@ Wi-Fi のパスフレーズは登録の時に平文で飛ぶ。esp32-racebox-bri
 - 誰も答えない間は、問い合わせの間隔を 1 秒から 8 秒まで延ばす
 - ビットレートは 500 kbit/s 固定 (`idf.py menuconfig` の "lapcam-dongle" で変えられる)
 
-## lapcam 側の設定
-
-RaceBox の分は SD カードの `osd-feed.json` に最初から入っている `racebox` の source がそのまま受ける。車の値を出すには source を足してテンプレートから参照する:
-
-```json
-"sources": {
-  "obd": { "type": "udp", "listen": ":5006", "match": { "type": "obd" }, "stale_ms": 1000 }
-},
-"slots": {
-  "textfile2": { "template": "{{if .obd.ok}}{{lpad 5 .obd.rpm}} rpm  TH {{bar 10 .obd.throttle_pct}}{{else}}OBD --{{end}}" }
-}
-```
-
 ## ビルドと書き込み
 
 ESP-IDF v6.1。[mise](https://mise.jdx.dev) のタスクは、ESP-IDF と WiCAN (USB) のあるホスト (既定は `wvx`) に ssh して実行する。
