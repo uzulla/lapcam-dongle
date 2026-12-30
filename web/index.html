@@ -93,7 +93,7 @@
 
 <section>
   <h2>車種</h2>
-  <p class="muted" style="margin:0 0 8px;font-size:14px">車種を選ぶと、車が自分で流している CAN フレームを聞くだけで値を取ります（送信しません）。選ばなければ OBD-II の問い合わせで取ります。</p>
+  <p class="muted" style="margin:0 0 8px;font-size:14px">車種を選ぶと、車が自分で流している CAN フレームを聞いて値を取ります（車が流していない値だけ、少数を問い合わせます）。選ばなければ全部を OBD-II の問い合わせで取ります。</p>
   <div class="row">
     <select id="car_sel" style="flex:1;min-width:12em"><option value="">（なし: OBD-II の問い合わせ）</option></select>
     <button id="car_set" class="primary" disabled>設定</button>
@@ -230,7 +230,7 @@ function showStatus(s) {
            : '<span class="warn">探しています…</span>';
   const o = s.obd || {};
   const [ot, oc] = OBD_STATES[o.state] || [o.state, 'muted'];
-  const car = o.car ? `車種 ${esc(o.car)}（聞くだけ）` : 'OBD-II の問い合わせ';
+  const car = o.car ? `車種 ${esc(o.car)}` : 'OBD-II の問い合わせ';
   const wifi = !s.wifi_configured ? '<span class="warn">未設定</span>'
              : s.ip && s.ip !== '0.0.0.0' ? `<span class="ok">${esc(s.ip)}</span> <span class="muted">${s.wifi_rssi} dBm</span>`
              : '<span class="warn">接続中…</span>';
@@ -259,6 +259,7 @@ const CAR_LABELS = {
   coolant_c: ['水温', '°C'], intake_c: ['吸気温', '°C'], oil_c: ['油温', '°C'], map_kpa: ['吸気圧', 'kPa'],
   maf_gps: ['吸入空気量', 'g/s'], timing_deg: ['点火時期', '°'], fuel_pct: ['燃料', '%'], baro_kpa: ['大気圧', 'kPa'],
   ecu_v: ['ECU 電圧', 'V'], ambient_c: ['外気温', '°C'], batt_v: ['電源電圧', 'V'],
+  inj_ms: ['噴射パルス幅', 'ms'], fuel_lph: ['燃料流量（計算）', 'L/h'], lambda: ['空燃比 λ', ''],
 };
 const CAR_BIG = ['rpm', 'speed_kmh'], CAR_BARS = ['pedal_pct', 'throttle_pct', 'brake_pct'];
 const CAR_META = ['type', 'seq', 'proto', 'car', 'ecu'];
@@ -412,7 +413,8 @@ if (demo) {
       ? { type: 'obd', seq: seq++, proto: 'can11/500', car: demoCar, rpm: Math.round(2000 + 4500 * w), speed_kmh: +speed.toFixed(1),
           pedal_pct: +(Math.max(0, Math.cos(t / 2)) * 100).toFixed(1), throttle_pct: +(10 + Math.max(0, Math.cos(t / 2)) * 80).toFixed(1),
           brake_pct: +brake.toFixed(1), steer_raw: Math.round(300 * Math.sin(t / 3)), wheel_fl_kmh: +speed.toFixed(1), wheel_fr_kmh: +(speed + 0.4).toFixed(1),
-          wheel_rl_kmh: +(speed - 0.2).toFixed(1), wheel_rr_kmh: +speed.toFixed(1), load_pct: 50.2, coolant_c: 90, intake_c: 25, batt_v: 14.1 }
+          wheel_rl_kmh: +(speed - 0.2).toFixed(1), wheel_rr_kmh: +speed.toFixed(1), load_pct: 50.2, coolant_c: 90, intake_c: 25,
+          inj_ms: +(2 + 6 * w).toFixed(2), maf_gps: +(5 + 60 * w).toFixed(2), lambda: 0.998, fuel_lph: +((5 + 60 * w) / 14.7 * 3600 / 745).toFixed(2), batt_v: 14.1 }
       : { type: 'obd', seq: seq++, proto: 'can11/500', ecu: '7E8', rpm: Math.round(2000 + 4500 * w), throttle_pct: +(10 + 80 * w).toFixed(1),
           speed_kmh: Math.round(speed), load_pct: 50.2, coolant_c: 90, intake_c: 25, ecu_v: 13.85, batt_v: 14.1 };
     onMessage('o', JSON.stringify(j));

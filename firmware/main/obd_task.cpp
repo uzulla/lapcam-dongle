@@ -1,6 +1,8 @@
 // The car side, over the WiCAN OBD's CAN transceiver. Two ways to get values, chosen by `car-set`:
-//  - With a car profile (components/obd/signals.h): only listen to the frames the car broadcasts
-//    by itself and decode them. Nothing is ever transmitted.
+//  - With a car profile (components/obd/signals.h): listen to the frames the car broadcasts by
+//    itself and decode them. Nothing is transmitted, unless the profile has values that must be
+//    asked for; those requests start only once the car's own frames are being received (so the
+//    bus is awake and the bitrate is right).
 //  - Without one: OBD-II polling. Frames move between the TWAI controller and obd::Engine, which
 //    decides what to ask and reads the answers.
 // Either way the result goes out as JSON datagrams on the OBD port.
@@ -289,25 +291,80 @@ static void runSurvey() {
          static_cast<unsigned long>(busErrors - errors0));
 }
 
-// With a profile: listens (never transmits) and sends the decoded values every kProfileSendMs.
-// Returns when the profile changes or a survey is asked for.
+// With a profile: listens and sends the decoded values every kProfileSendMs; asks for the
+// profile's polled values, if it has any. Returns when the profile changes, a survey is asked
+// for, or the controller needs a fresh start.
 static void follow(const obd::Profile& p) {
+  static uint8_t txData[8];
+  static twai_frame_t txFrame;
   const uint32_t mark = interrupts;
   obd::Decoder decoder(p);
+  // Starts unable to transmit (not even acknowledgements or error frames). A profile with polls
+  // switches to a transmitting controller once the car's frames are being received, and back
+  // when they stop.
   twai_node_handle_t node = openNode(p.bitrate, true);
+  bool canSend = false;
+  uint32_t freshAt = nowMs();
   uint32_t sentAt = nowMs();
   uint32_t errors0 = busErrors, checkedAt = sentAt;
   bool wrongBitrate = false;
-  ESP_LOGI(TAG, "following %s (%s), listen only", p.name, p.title);
-  while (interrupts == mark) {
+  bool txBusy = false, restart = false;
+  uint32_t txAt = 0;
+  ESP_LOGI(TAG, "following %s (%s), %s", p.name, p.title,
+           p.pollCount ? "listening and asking for a few values" : "listen only");
+  while (interrupts == mark && !restart) {
     Event ev;
-    if (xQueueReceive(events, &ev, pdMS_TO_TICKS(kProfileSendMs)) == pdTRUE) {
+    if (xQueueReceive(events, &ev, pdMS_TO_TICKS(p.pollCount ? 10 : kProfileSendMs)) == pdTRUE) {
       const uint32_t now = nowMs();
       do {
-        if (ev.type == EvType::Rx) decoder.onFrame(ev.frame, now);
+        switch (ev.type) {
+          case EvType::Rx:
+            decoder.onFrame(ev.frame, now);
+            break;
+          case EvType::TxDone:
+            txBusy = false;
+            break;
+          case EvType::TxFailed:
+            txBusy = false;
+            decoder.onTxFailed(now);
+            break;
+          case EvType::BusOff:
+            ESP_LOGW(TAG, "bus off");
+            restart = true;
+            break;
+        }
       } while (xQueueReceive(events, &ev, 0) == pdTRUE);
     }
     const uint32_t now = nowMs();
+    // Ask only while the car's own frames are coming in: nothing is sent to a sleeping car or
+    // onto a bus at another bitrate.
+    const bool fresh = decoder.fresh(now);
+    if (fresh) freshAt = now;
+    if (p.pollCount && !txBusy && (canSend ? now - freshAt > 2000 : fresh)) {
+      canSend = !canSend;
+      closeNode(node);
+      node = openNode(p.bitrate, !canSend);
+      ESP_LOGI(TAG, "%s", canSend ? "car is awake: asking too" : "car went quiet: listening only");
+    }
+    obd::CanFrame req;
+    if (canSend && !txBusy && fresh && decoder.nextRequest(now, req)) {
+      memcpy(txData, req.data, sizeof(txData));
+      txFrame = {};
+      txFrame.header.id = req.id;
+      txFrame.header.dlc = 8;
+      txFrame.buffer = txData;
+      txFrame.buffer_len = sizeof(txData);
+      if (twai_node_transmit(node, &txFrame, 0) == ESP_OK) {
+        txBusy = true;
+        txAt = now;
+      } else {
+        decoder.onTxFailed(now);
+      }
+    }
+    if (txBusy && now - txAt > 500) {
+      ESP_LOGW(TAG, "transmit stuck");
+      restart = true;
+    }
     if (now - sentAt < kProfileSendMs) continue;
     sentAt = now;
     readBatt();

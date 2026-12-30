@@ -385,14 +385,122 @@ static void test_profile_mazda_nc() {
   TEST_ASSERT_FALSE(d.fresh(now));
 }
 
+// The NC's polled values: injector pulse width (service 22), air flow and lambda (service 01).
+static void test_profile_polls() {
+  const obd::Profile* p = obd::findProfile("mazda-nc");
+  TEST_ASSERT_EQUAL(3, p->pollCount);
+  TEST_ASSERT_TRUE(obd::profileWants(*p, 0x7E8));
+  obd::Decoder d(*p);
+  uint32_t now = 5000;
+  CanFrame tx;
+
+  // Answers each request after 10 ms, as the engine ECU would. Returns what was asked, in order.
+  std::vector<std::string> asked;
+  bool ecuAnswers = true, refusePulseWidth = false;
+  auto run = [&](uint32_t ms) {
+    std::vector<std::pair<uint32_t, CanFrame>> pending;
+    for (const uint32_t end = now + ms; now < end; now++) {
+      if (now % 10 == 0) d.onFrame(frame(0x201, false, {0x32, 0xC8, 0, 0, 0x57, 0x44, 0x5B, 0xFF}), now);
+      if (d.nextRequest(now, tx)) {
+        TEST_ASSERT_EQUAL_HEX32(0x7E0, tx.id);
+        TEST_ASSERT_FALSE(tx.ext);
+        TEST_ASSERT_EQUAL(8, tx.len);
+        std::vector<uint8_t> a;
+        if (tx.data[1] == 0x22 && tx.data[2] == 0x14 && tx.data[3] == 0x10) {
+          TEST_ASSERT_EQUAL_HEX8(0x03, tx.data[0]);
+          asked.push_back("inj");
+          a = refusePulseWidth ? std::vector<uint8_t>{0x03, 0x7F, 0x22, 0x31}
+                               : std::vector<uint8_t>{0x05, 0x62, 0x14, 0x10, 0x01, 0xF4};  // 500 * 0.008 = 4.00 ms
+        } else if (tx.data[1] == 0x01 && tx.data[2] == 0x10) {
+          TEST_ASSERT_EQUAL_HEX8(0x02, tx.data[0]);
+          asked.push_back("maf");
+          a = {0x04, 0x41, 0x10, 0x07, 0xD0};  // 20.00 g/s
+        } else if (tx.data[1] == 0x01 && tx.data[2] == 0x34) {
+          asked.push_back("lambda");
+          a = {0x06, 0x41, 0x34, 0x80, 0x00, 0x80, 0x00};  // 1.000
+        } else {
+          TEST_FAIL_MESSAGE("unexpected request");
+        }
+        if (ecuAnswers) pending.push_back({now + 10, frame(0x7E8, false, a)});
+      }
+      for (size_t i = 0; i < pending.size();) {
+        if (pending[i].first <= now) {
+          d.onFrame(pending[i].second, now);
+          pending.erase(pending.begin() + i);
+        } else {
+          i++;
+        }
+      }
+    }
+  };
+
+  run(2000);
+  // 100 ms, 100 ms and 200 ms periods: about 20 + 20 + 10 requests in 2 s, one at a time.
+  int inj = 0, maf = 0, lambda = 0;
+  for (const auto& a : asked) (a == "inj" ? inj : a == "maf" ? maf : lambda)++;
+  TEST_ASSERT_INT_WITHIN(3, 19, inj);
+  TEST_ASSERT_INT_WITHIN(3, 19, maf);
+  TEST_ASSERT_INT_WITHIN(2, 10, lambda);
+  int64_t v;
+  TEST_ASSERT_TRUE(d.valueMilli("inj_ms", now, v));
+  TEST_ASSERT_EQUAL(4000, v);
+  TEST_ASSERT_TRUE(d.valueMilli("maf_gps", now, v));
+  TEST_ASSERT_EQUAL(20000, v);
+  TEST_ASSERT_TRUE(d.valueMilli("lambda", now, v));
+  TEST_ASSERT_EQUAL(1000, v);
+  char json[768];
+  TEST_ASSERT_GREATER_THAN(0, d.toJson(now, 1, -1, json, sizeof(json)));
+  // 20 g/s of air at lambda 1: 20 / 14.7 * 3600 / 745 = 6.57 L/h.
+  TEST_ASSERT_NOT_NULL(strstr(json, "\"inj_ms\":4.00,\"maf_gps\":20.00,\"lambda\":1.000,\"fuel_lph\":6.57}"));
+
+  // A value the ECU refuses is asked for rarely; the others go on, and fuel_lph does not need it.
+  refusePulseWidth = true;
+  now += obd::Decoder::kPollStaleMs;
+  asked.clear();
+  run(10000);
+  inj = 0;
+  for (const auto& a : asked) inj += a == "inj";
+  TEST_ASSERT_LESS_THAN(8, inj);
+  TEST_ASSERT_FALSE(d.valueMilli("inj_ms", now, v));
+  TEST_ASSERT_TRUE(d.valueMilli("maf_gps", now, v));
+  TEST_ASSERT_GREATER_THAN(0, d.toJson(now, 1, -1, json, sizeof(json)));
+  TEST_ASSERT_NULL(strstr(json, "inj_ms"));
+  TEST_ASSERT_NOT_NULL(strstr(json, "\"fuel_lph\":6.57"));
+
+  // An ECU that stops answering: requests thin out, the values go stale, the broadcast ones stay.
+  ecuAnswers = false;
+  asked.clear();
+  run(10000);
+  TEST_ASSERT_LESS_THAN(30, asked.size());
+  TEST_ASSERT_FALSE(d.valueMilli("maf_gps", now, v));
+  TEST_ASSERT_TRUE(d.valueMilli("rpm", now, v));
+  TEST_ASSERT_GREATER_THAN(0, d.toJson(now, 1, -1, json, sizeof(json)));
+  TEST_ASSERT_NULL(strstr(json, "fuel_lph"));
+
+  // A failed transmission frees the slot at once.
+  now += obd::Decoder::kPollBackoffMs;
+  TEST_ASSERT_TRUE(d.nextRequest(now, tx));
+  TEST_ASSERT_FALSE(d.nextRequest(now + 1, tx));
+  d.onTxFailed(now + 1);
+  TEST_ASSERT_TRUE(d.nextRequest(now + 1, tx));
+}
+
 // Every profile fits the decoder and the datagram, with every value at its widest.
 static void test_profiles_fit() {
   for (size_t i = 0; i < obd::kProfileCount; i++) {
     const obd::Profile& p = obd::kProfiles[i];
     TEST_ASSERT_TRUE(p.count <= obd::Decoder::kMaxSignals);
+    TEST_ASSERT_TRUE(p.pollCount <= obd::Decoder::kMaxPolls);
     obd::Decoder d(p);
     for (size_t k = 0; k < p.count; k++) {
       d.onFrame(frame(p.signals[k].id, false, {0x80, 0x00, 0x80, 0x00, 0x80, 0x00, 0x80, 0x00}), 0);
+    }
+    for (uint32_t now = 0; now < p.pollCount * 2; now++) {
+      CanFrame tx;
+      if (!d.nextRequest(now, tx)) continue;
+      const bool s22 = tx.data[1] == 0x22;
+      d.onFrame(frame(p.respId, false, s22 ? std::vector<uint8_t>{0x05, 0x62, tx.data[2], tx.data[3], 0xFF, 0xFF}
+                                           : std::vector<uint8_t>{0x04, 0x41, tx.data[2], 0xFF, 0xFF}), now);
     }
     char json[768];
     const size_t n = d.toJson(0, 4000000000u, 65000, json, sizeof(json));
@@ -412,6 +520,7 @@ int main() {
   RUN_TEST(test_one_pid_stops_answering);
   RUN_TEST(test_negative_response_and_pending);
   RUN_TEST(test_profile_mazda_nc);
+  RUN_TEST(test_profile_polls);
   RUN_TEST(test_profiles_fit);
   return UNITY_END();
 }

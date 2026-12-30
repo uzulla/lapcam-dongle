@@ -36,9 +36,9 @@ RaceBox / Wi-Fi / BLE 設定の部分は esp32-racebox-bridge から持ってき
 | | 車種プロファイル (`car-set <名前>`) | OBD-II のポーリング (`car-clear`、既定) |
 |---|---|---|
 | 取り方 | 車が自分で流している CAN フレームを聞いて切り出す | ECU に 1 つずつ問い合わせる (サービス 01) |
-| 送信 | **一切しない** (ACK も返さない) | 問い合わせを送る |
+| 送信 | 基本はしない。車が流していない値がプロファイルにある時だけ、その分を問い合わせる (下記) | 問い合わせを送る |
 | 速さ | 車が流す速さ (NC は主な値が毎秒 100 回)。25 件/秒で送る | ECU の応答の速さで決まる (1 周で数個) |
-| 取れる値 | その車が流しているもの (ブレーキ、舵角、各輪の車速なども) | 標準の PID だけ |
+| 取れる値 | その車が流しているもの (ブレーキ、舵角、各輪の車速なども) と、メーカー独自の問い合わせで取れるもの | 標準の PID だけ |
 | 車ごとの用意 | フレームの定義 (プロファイル) が要る | 要らない (ECU が持つ PID を尋ねて自動で合わせる) |
 
 OBD ポートに車内の CAN がそのまま出ている車 (NC など) はプロファイルが向く。ゲートウェイがあって何も流れてこない車は
@@ -48,20 +48,32 @@ OBD ポートに車内の CAN がそのまま出ている車 (NC など) はプ�
 
 | 名前 | 車 | 値 |
 |---|---|---|
-| `mazda-nc` | マツダ ロードスター / MX-5 NC (2005-2015) | `rpm` `speed_kmh` `pedal_pct` `throttle_pct` `brake_pct` `steer_raw` `wheel_fl_kmh` `wheel_fr_kmh` `wheel_rl_kmh` `wheel_rr_kmh` `load_pct` `coolant_c` `intake_c` |
+| `mazda-nc` | マツダ ロードスター / MX-5 NC (2005-2015) | 流れているもの: `rpm` `speed_kmh` `pedal_pct` `throttle_pct` `brake_pct` `steer_raw` `wheel_fl_kmh` `wheel_fr_kmh` `wheel_rl_kmh` `wheel_rr_kmh` `load_pct` `coolant_c` `intake_c`。問い合わせるもの: `inj_ms` `maf_gps` `lambda` (と、計算で出す `fuel_lph`) |
 
 ```json
 {"type":"obd","seq":3,"proto":"can11/500","car":"mazda-nc","rpm":3250,"speed_kmh":123.4,"pedal_pct":45.5,
  "brake_pct":50.0,"steer_raw":-200,"wheel_fl_kmh":123.1,"wheel_fr_kmh":123.6,"wheel_rl_kmh":123.4,"wheel_rr_kmh":123.4,
- "load_pct":50.2,"coolant_c":90,"intake_c":25,"batt_v":14.1}
+ "load_pct":50.2,"coolant_c":90,"intake_c":25,"inj_ms":4.00,"maf_gps":20.00,"lambda":1.000,"fuel_lph":6.57,"batt_v":14.1}
 ```
 
-- 0.5 秒以上流れてこない値は外す。何も流れてこなくなる (イグニッション OFF) とデータグラムが止まる
+- 0.5 秒以上流れてこない値は外す (問い合わせる値は 1.5 秒)。何も流れてこなくなる (イグニッション OFF) とデータグラムが止まる
 - NC の定義は RaceChrono 用のコミュニティの資料
   ([mazda_mx5_nc.md](https://github.com/timurrrr/RaceChronoDiyBleDevice/blob/master/can_db/mazda_mx5_nc.md)) から。
   **実車で未確認**。特に `pedal_pct` (資料の式が 2 通りある)、`brake_pct` (踏んでいない時の値 102 からの換算)、
   `steer_raw` (単位が不明。右が正) は合わせ直しが要る見込み。`brake_pct` と `steer_raw` は DSC 付きの車だけ
-- プロファイルを足す: `firmware/components/obd/signals.cpp` に表 (フレームの ID、バイト位置、倍率) を 1 つ足して `kProfiles` に載せる
+- **燃料 (NC)**: 噴射量は車が流していないので、エンジンの ECU (`7E0`) に問い合わせる。**ここだけは dongle が送信する**
+  | メンバー | 問い合わせ | 間隔 | |
+  |---|---|---|---|
+  | `inj_ms` | サービス 22 の `1410` | 100 ms | インジェクタの噴射パルス幅 (ms。1 カウント 0.008 ms) |
+  | `maf_gps` | サービス 01 の `10` | 100 ms | 吸入空気量 (g/s) |
+  | `lambda` | サービス 01 の `34` | 200 ms | 実測の空燃比 λ (A/F センサー) |
+  | `fuel_lph` | (計算) | — | 燃料流量 (L/h) = `maf_gps` ÷ (14.7 × `lambda`) × 3600 ÷ 745。空気の量から求めた推定値で、ガソリンの密度を 0.745 kg/L としている |
+
+  - 定義はコミュニティの PID 一覧 ([NC_MX5_OBD_PIDS_REV_160602A](https://docs.google.com/spreadsheets/d/1zh_cRuvN_xctq6TnAiIRWuEuGqjH27R7DWy7d7ai0YE/pubhtml?gid=921117598&single=true)) から。**実車で未確認**
+  - 問い合わせは 1 つずつで、合わせて毎秒 25 回ほど。車のフレームを受信できている間だけ送る (受信できるまでは送信できない状態で CAN を開き、
+    2 秒途切れたらその状態に戻す。眠っている車や、ビットレートの違うバスには何も送らない)
+  - ECU が断る・答えない値は 3 回で見切りをつけ、以後は 5 秒に 1 回だけ試す
+- プロファイルを足す: `firmware/components/obd/signals.cpp` に表 (フレームの ID、バイト位置、倍率。問い合わせる値があればその表も) を足して `kProfiles` に載せる
 
 ### 新しい車を調べる
 

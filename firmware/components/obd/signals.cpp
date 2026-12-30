@@ -1,5 +1,6 @@
 #include "signals.h"
 
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -27,8 +28,18 @@ static const Signal kMazdaNc[] = {
     {"intake_c", 0x240, 4, 1, false, 1, 1, -40000, 0},
 };
 
+// Not broadcast, so asked from the engine ECU (7E0 / 7E8). From the community PID list
+// "NC_MX5_OBD_PIDS_REV_160602A" (and the Torque "Mazda MX5 NC" set for the pulse width).
+// With maf_gps and lambda, the decoder adds fuel_lph (see Decoder::toJson).
+static const Poll kMazdaNcPolls[] = {
+    {"inj_ms", 0x22, 0x1410, 2, 8, 1000, 0, 2, 100},   // injector pulse width, 0.008 ms per count
+    {"maf_gps", 0x01, 0x10, 2, 1, 100, 0, 2, 100},     // mass air flow
+    {"lambda", 0x01, 0x34, 2, 1, 32768, 0, 3, 200},    // actual equivalence ratio (wide-band sensor)
+};
+
 const Profile kProfiles[] = {
-    {"mazda-nc", "Mazda MX-5 / Roadster NC", 500000, kMazdaNc, sizeof(kMazdaNc) / sizeof(kMazdaNc[0])},
+    {"mazda-nc", "Mazda MX-5 / Roadster NC", 500000, kMazdaNc, sizeof(kMazdaNc) / sizeof(kMazdaNc[0]),
+     kMazdaNcPolls, sizeof(kMazdaNcPolls) / sizeof(kMazdaNcPolls[0]), 0x7E0, 0x7E8},
 };
 const size_t kProfileCount = sizeof(kProfiles) / sizeof(kProfiles[0]);
 
@@ -40,6 +51,7 @@ const Profile* findProfile(const char* name) {
 }
 
 bool profileWants(const Profile& p, uint32_t id) {
+  if (p.pollCount && id == p.respId) return true;
   for (size_t i = 0; i < p.count; i++) {
     if (p.signals[i].id == id) return true;
   }
@@ -48,6 +60,24 @@ bool profileWants(const Profile& p, uint32_t id) {
 
 void Decoder::onFrame(const CanFrame& f, uint32_t nowMs) {
   if (f.ext) return;
+  if (waiting_ >= 0 && f.id == profile_.respId && f.len >= 4) {
+    // Single frame: [length][service + 0x40][id ...][value ...], or [03][7F][service][reason].
+    const Poll& p = profile_.polls[waiting_];
+    const uint8_t n = f.data[0];
+    const uint8_t idLen = p.service == 0x22 ? 2 : 1;
+    if (n >= 3 && n <= 7 && n < f.len && f.data[1] == 0x7F && f.data[2] == p.service) {
+      if (f.data[3] != 0x78) pollDone(nowMs, false);  // 0x78 = "wait, still working on it"
+    } else if (n >= 1 + idLen + p.bytes && n <= 7 && n < f.len && f.data[1] == p.service + 0x40 &&
+               (idLen == 2 ? (f.data[2] << 8 | f.data[3]) : f.data[2]) == p.id) {
+      const uint8_t* v = &f.data[1 + idLen + 1];
+      PollState& st = polls_[waiting_];
+      st.raw = p.bytes == 2 ? (v[0] << 8 | v[1]) : v[0];
+      st.atMs = nowMs;
+      st.have = true;
+      pollDone(nowMs, true);
+    }
+    return;
+  }
   for (size_t i = 0; i < profile_.count && i < kMaxSignals; i++) {
     const Signal& s = profile_.signals[i];
     if (s.id != f.id || s.pos + s.bytes > f.len) continue;
@@ -72,6 +102,69 @@ int64_t Decoder::milli(size_t i) const {
   return v;
 }
 
+// The request that is out has been answered, refused or given up on.
+void Decoder::pollDone(uint32_t nowMs, bool answered) {
+  PollState& st = polls_[waiting_];
+  if (answered) {
+    st.misses = 0;
+    st.dueMs = nowMs + profile_.polls[waiting_].periodMs;
+  } else {
+    // Refused or silent three times in a row: this car does not have it; ask rarely.
+    if (st.misses < 3) st.misses++;
+    st.dueMs = nowMs + (st.misses >= 3 ? kPollBackoffMs : profile_.polls[waiting_].periodMs);
+  }
+  waiting_ = -1;
+}
+
+bool Decoder::nextRequest(uint32_t nowMs, CanFrame& out) {
+  if (waiting_ >= 0) {
+    if (static_cast<int32_t>(nowMs - deadline_) < 0) return false;
+    pollDone(nowMs, false);
+  }
+  // The one that has been due the longest.
+  int pick = -1;
+  int32_t worst = -1;
+  for (size_t i = 0; i < profile_.pollCount && i < kMaxPolls; i++) {
+    const int32_t late = polls_[i].started ? static_cast<int32_t>(nowMs - polls_[i].dueMs) : INT32_MAX;
+    if (late >= 0 && late > worst) {
+      worst = late;
+      pick = i;
+    }
+  }
+  if (pick < 0) return false;
+  const Poll& p = profile_.polls[pick];
+  out = {};
+  out.id = profile_.reqId;
+  out.len = 8;
+  if (p.service == 0x22) {
+    out.data[0] = 0x03;
+    out.data[1] = 0x22;
+    out.data[2] = p.id >> 8;
+    out.data[3] = p.id & 0xFF;
+  } else {
+    out.data[0] = 0x02;
+    out.data[1] = p.service;
+    out.data[2] = p.id & 0xFF;
+  }
+  polls_[pick].started = true;
+  waiting_ = pick;
+  deadline_ = nowMs + kPollTimeoutMs;
+  return true;
+}
+
+void Decoder::onTxFailed(uint32_t nowMs) {
+  if (waiting_ >= 0) pollDone(nowMs, false);
+}
+
+int64_t Decoder::pollMilli(size_t i) const {
+  const Poll& p = profile_.polls[i];
+  return static_cast<int64_t>(polls_[i].raw) * 1000 * p.mul / p.div + p.offsetMilli;
+}
+
+bool Decoder::pollFresh(size_t i, uint32_t nowMs) const {
+  return polls_[i].have && nowMs - polls_[i].atMs <= kPollStaleMs;
+}
+
 bool Decoder::fresh(uint32_t nowMs) const {
   for (size_t i = 0; i < profile_.count && i < kMaxSignals; i++) {
     if (values_[i].have && nowMs - values_[i].atMs <= kStaleMs) return true;
@@ -84,6 +177,12 @@ bool Decoder::valueMilli(const char* key, uint32_t nowMs, int64_t& out) const {
     if (strcmp(profile_.signals[i].key, key) != 0) continue;
     if (!values_[i].have || nowMs - values_[i].atMs > kStaleMs) return false;
     out = milli(i);
+    return true;
+  }
+  for (size_t i = 0; i < profile_.pollCount && i < kMaxPolls; i++) {
+    if (strcmp(profile_.polls[i].key, key) != 0) continue;
+    if (!pollFresh(i, nowMs)) return false;
+    out = pollMilli(i);
     return true;
   }
   return false;
@@ -100,6 +199,25 @@ size_t Decoder::toJson(uint32_t nowMs, uint32_t seq, int battMv, char* buf, size
     w = snprintf(buf + n, size - n, ",\"%s\":", profile_.signals[i].key);
     if (w <= 0 || static_cast<size_t>(w) >= size - n) return 0;
     n = appendFixed(buf, size, n + w, milli(i), profile_.signals[i].decimals);
+    if (!n) return 0;
+  }
+  int64_t maf = -1, lambda = -1;
+  for (size_t i = 0; i < profile_.pollCount && i < kMaxPolls; i++) {
+    if (!pollFresh(i, nowMs)) continue;
+    const Poll& p = profile_.polls[i];
+    if (strcmp(p.key, "maf_gps") == 0) maf = pollMilli(i);
+    if (strcmp(p.key, "lambda") == 0) lambda = pollMilli(i);
+    w = snprintf(buf + n, size - n, ",\"%s\":", p.key);
+    if (w <= 0 || static_cast<size_t>(w) >= size - n) return 0;
+    n = appendFixed(buf, size, n + w, pollMilli(i), p.decimals);
+    if (!n) return 0;
+  }
+  // Fuel flow worked out from the air: fuel = air / (14.7 * lambda), petrol at 0.745 kg/L.
+  //   L/h = maf[g/s] / (14.7 * lambda) * 3600 / 745
+  if (maf >= 0 && lambda > 0) {
+    w = snprintf(buf + n, size - n, ",\"fuel_lph\":");
+    if (w <= 0 || static_cast<size_t>(w) >= size - n) return 0;
+    n = appendFixed(buf, size, n + w, maf * 7200000 / (lambda * 21903), 2);
     if (!n) return 0;
   }
   if (battMv >= 0) {
