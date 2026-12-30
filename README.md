@@ -12,18 +12,64 @@ RaceBox Mini --BLE--------┘
 | 送るもの | ポート | 中身 |
 |---|---|---|
 | RaceBox | 5005 | `type: "racebox"` (GPS・速度・G・ジャイロ、最大 25 件/秒) と `type: "status"` (1 秒ごと)。[esp32-racebox-bridge](https://github.com/uzulla/esp32-racebox-bridge) と同じ形式なので、lapcam 側は今の設定のまま受けられる |
-| OBD | 5006 | `type: "obd"` (回転数・スロットル開度・アクセル開度など)。ポーリング 1 周ごとに 1 件 |
+| 車 | 5006 | `type: "obd"` (回転数・アクセル開度・ブレーキなど)。取り方は車ごとに 2 通り ([車ごとの違い](#車ごとの違い)) |
 
 RaceBox / Wi-Fi / BLE 設定の部分は esp32-racebox-bridge から持ってきたもの (表示と SD ログは無い)。
 
 ## 状態
 
 - 実機 (WiCAN OBD v3.00) で起動し、RaceBox Mini に BLE で繋がって 25 件/秒を受けるところまで確認済み
-- **OBD は車に繋いで試していない**。確認できているのはホスト上のユニットテスト (ECU を模したもの) と、車に繋がない時に `no_answer` になることだけ
+- **車に繋いで試していない** (OBD-II のポーリングも、NC のプロファイルも)。確認できているのはホスト上のユニットテスト (ECU やフレームを模したもの) と、車に繋がない時の状態 (`no_answer` / `listening`) だけ
 - Wi-Fi に繋いで UDP が lapcam に届くところも未確認
 - **エンジンを切った車に挿しっぱなしにしない**。省電力 (電圧を見て眠る) をまだ入れていないので、Wi-Fi と BLE が動き続けてバッテリーを減らす
 
-## OBD のデータグラム
+## 車ごとの違い
+
+車の値の取り方は 2 通りあり、`car-set` で選ぶ (NVS に保存され、再起動しても残る)。どちらでも JSON のメンバー名は揃えてあるので
+(`rpm`、`pedal_pct`、`speed_kmh` など)、lapcam のテンプレートは車を替えても同じものが使える。
+
+| | 車種プロファイル (`car-set <名前>`) | OBD-II のポーリング (`car-clear`、既定) |
+|---|---|---|
+| 取り方 | 車が自分で流している CAN フレームを聞いて切り出す | ECU に 1 つずつ問い合わせる (サービス 01) |
+| 送信 | **一切しない** (ACK も返さない) | 問い合わせを送る |
+| 速さ | 車が流す速さ (NC は主な値が毎秒 100 回)。25 件/秒で送る | ECU の応答の速さで決まる (1 周で数個) |
+| 取れる値 | その車が流しているもの (ブレーキ、舵角、各輪の車速なども) | 標準の PID だけ |
+| 車ごとの用意 | フレームの定義 (プロファイル) が要る | 要らない (ECU が持つ PID を尋ねて自動で合わせる) |
+
+OBD ポートに車内の CAN がそのまま出ている車 (NC など) はプロファイルが向く。ゲートウェイがあって何も流れてこない車は
+ポーリングで取る。2008 年頃より前の CAN でない車 (K-Line など) は WiCAN のハードが対応しない。
+
+### プロファイル
+
+| 名前 | 車 | 値 |
+|---|---|---|
+| `mazda-nc` | マツダ ロードスター / MX-5 NC (2005-2015) | `rpm` `speed_kmh` `pedal_pct` `throttle_pct` `brake_pct` `steer_raw` `wheel_fl_kmh` `wheel_fr_kmh` `wheel_rl_kmh` `wheel_rr_kmh` `load_pct` `coolant_c` `intake_c` |
+
+```json
+{"type":"obd","seq":3,"proto":"can11/500","car":"mazda-nc","rpm":3250,"speed_kmh":123.4,"pedal_pct":45.5,
+ "brake_pct":50.0,"steer_raw":-200,"wheel_fl_kmh":123.1,"wheel_fr_kmh":123.6,"wheel_rl_kmh":123.4,"wheel_rr_kmh":123.4,
+ "load_pct":50.2,"coolant_c":90,"intake_c":25,"batt_v":14.1}
+```
+
+- 0.5 秒以上流れてこない値は外す。何も流れてこなくなる (イグニッション OFF) とデータグラムが止まる
+- NC の定義は RaceChrono 用のコミュニティの資料
+  ([mazda_mx5_nc.md](https://github.com/timurrrr/RaceChronoDiyBleDevice/blob/master/can_db/mazda_mx5_nc.md)) から。
+  **実車で未確認**。特に `pedal_pct` (資料の式が 2 通りある)、`brake_pct` (踏んでいない時の値 102 からの換算)、
+  `steer_raw` (単位が不明。右が正) は合わせ直しが要る見込み。`brake_pct` と `steer_raw` は DSC 付きの車だけ
+- プロファイルを足す: `firmware/components/obd/signals.cpp` に表 (フレームの ID、バイト位置、倍率) を 1 つ足して `kProfiles` に載せる
+
+### 新しい車を調べる
+
+```sh
+mise run car:list              # このファームウェアが知っているプロファイル
+mise run car:set -- mazda-nc   # プロファイルを選ぶ (mise run car:clear で OBD-II のポーリングに戻す)
+mise run can:survey            # 3 秒聞いて、流れている CAN ID と頻度と最新のバイト列を出す (送信しない)
+```
+
+`can:survey` で何も出なければその車はポーリングで取る。ポーリングで ECU が見つかると、対応している PID の一覧 (01〜60 のビット列) が
+ログに出る。
+
+## OBD-II のポーリングのデータグラム
 
 ```json
 {"type":"obd","seq":7,"proto":"can11/500","ecu":"7E8","rpm":3250,"throttle_pct":45.1,"pedal_pct":100.0,
@@ -53,7 +99,7 @@ RaceBox / Wi-Fi / BLE 設定の部分は esp32-racebox-bridge から持ってき
 
 ## lapcam 側の設定
 
-RaceBox の分は SD カードの `osd-feed.json` に最初から入っている `racebox` の source がそのまま受ける。OBD を出すには source を足してテンプレートから参照する:
+RaceBox の分は SD カードの `osd-feed.json` に最初から入っている `racebox` の source がそのまま受ける。車の値を出すには source を足してテンプレートから参照する:
 
 ```json
 "sources": {
@@ -73,6 +119,7 @@ mise run fw:test       # ユニットテスト (RaceBox のパーサ、OBD の�
 mise run fw:flash      # ビルドして書き込む
 mise run fw:log        # シリアルコンソールを 10 秒
 mise run wifi:set      # Wi-Fi の SSID とパスワードを USB 経由で保存 (NVS。ソースにもイメージにも入らない)
+mise run car:set -- mazda-nc   # 車種プロファイルを選ぶ (上の「車ごとの違い」)
 mise run ble:status    # 起動後 60 秒の間、BLE で状態を読む (RaceBox / OBD / Wi-Fi)
 mise run fw:ap         # 自前の AP (LAPCAMDG-XXXXXX) の SSID とパスワード。ビルドごとに変わる
 ```
@@ -101,4 +148,4 @@ MeatPi の [wican-fw](https://github.com/meatpiHQ/wican-fw) の `hw_config.h` �
 | 電源電圧 (ADC1 ch4、116/16 倍) | 4 |
 | LED: 電源 (high で点灯) | 7 |
 | LED: CONNECTED (low で点灯。Wi-Fi で送り先がある) | 8 |
-| LED: ACTIVE (low で点灯。ECU をポーリング中) | 9 |
+| LED: ACTIVE (low で点灯。車の値が取れている) | 9 |

@@ -14,10 +14,10 @@ enum class Led { Connected, Active };
 void setLed(Led led, bool on);
 
 enum class ObdState : uint8_t {
-  Listening,     // checking the bus before sending anything
+  Listening,     // nothing useful seen yet (with a car profile), or checking the bus before sending
   WrongBitrate,  // the bus is busy at another bitrate: staying silent
   NoAnswer,      // no ECU answers (not plugged in, or ignition off)
-  Running,       // polling an ECU
+  Running,       // getting values
 };
 
 struct ObdStatus {
@@ -29,7 +29,16 @@ struct ObdStatus {
   uint32_t timeouts;
   uint32_t messages;   // "obd" datagrams sent
   int battMv;          // supply voltage at the OBD connector (pin 16), -1 = not measured yet
+  const char* car;     // car profile in use, "" = OBD-II polling
 };
+
+// Chooses the car profile ("" = none: OBD-II polling), saves it and switches at once.
+// Returns an error message, or nullptr.
+const char* carSet(const char* name);
+// Prints the profiles this firmware knows, one "CAR ..." line each.
+void carList();
+// Listens for a few seconds and prints every CAN id seen ("SURVEY ..." lines, then "SURVEY done").
+void canSurvey();
 
 void obdStart();
 ObdStatus obdStatus();

@@ -665,14 +665,15 @@ static void sendStatus() {
       "\"data_packets\":%lu,\"other_packets\":%lu,\"checksum_errors\":%lu,"
       "\"length_errors\":%lu,\"dropped_bytes\":%lu,\"udp_errors\":%lu,"
       "\"wifi_configured\":%s,\"wifi_rssi\":%d,\"ip\":\"" IPSTR "\",\"free_heap\":%lu,"
-      "\"obd\":{\"state\":\"%s\",\"ecu\":\"%lX\",\"can_frames\":%lu,\"bus_errors\":%lu,"
+      "\"obd\":{\"state\":\"%s\",\"car\":\"%s\",\"ecu\":\"%lX\",\"can_frames\":%lu,\"bus_errors\":%lu,"
       "\"responses\":%lu,\"timeouts\":%lu,\"messages\":%lu,\"batt_mv\":%d}}",
       (unsigned long)(esp_timer_get_time() / 1000), kStates[static_cast<int>(state)],
       state == BleState::Scanning ? "" : targetName, (unsigned long)dataPackets,
       (unsigned long)otherPackets, (unsigned long)parser.checksumErrors(),
       (unsigned long)parser.lengthErrors(), (unsigned long)droppedBytes.load(),
       (unsigned long)udpErrors.load(), wifiConfigured ? "true" : "false", rssi, IP2STR(&ip.ip),
-      (unsigned long)esp_get_free_heap_size(), app::obdStateName(obd.state), (unsigned long)obd.ecu,
+      (unsigned long)esp_get_free_heap_size(), app::obdStateName(obd.state), obd.car,
+      (unsigned long)obd.ecu,
       (unsigned long)obd.canFrames, (unsigned long)obd.busErrors, (unsigned long)obd.responses,
       (unsigned long)obd.timeouts, (unsigned long)obd.messages, obd.battMv);
   if (n <= 0 || static_cast<size_t>(n) >= sizeof(json)) return;
@@ -707,6 +708,10 @@ static void dataTask(void*) {
 //   wifi-set<TAB><ssid><TAB><password>   save credentials to NVS and reconnect
 //   wifi-clear                           erase credentials
 //   ble-disconnect                       drop the BLE link (it reconnects by itself)
+//   car-list                             car profiles in this firmware
+//   car-set <name>                       use a car profile: only listen to the car's own frames
+//   car-clear                            no profile: OBD-II polling
+//   can-survey                           list the CAN ids on the bus (listens for 3 s)
 
 static void handleCommand(char* line) {
   if (strncmp(line, "wifi-set\t", 9) == 0) {
@@ -734,6 +739,19 @@ static void handleCommand(char* line) {
     } else {
       printf("ERR ble not connected\n");
     }
+  } else if (strcmp(line, "car-list") == 0) {
+    app::carList();
+    printf("OK\n");
+  } else if (strncmp(line, "car-set ", 8) == 0 || strcmp(line, "car-clear") == 0) {
+    const char* name = line[4] == 's' ? line + 8 : "";
+    if (const char* err = line[4] == 's' && !name[0] ? "usage: car-set <name>" : app::carSet(name)) {
+      printf("ERR %s\n", err);
+    } else {
+      printf("OK car %s\n", name[0] ? name : "(none)");
+    }
+  } else if (strcmp(line, "can-survey") == 0) {
+    app::canSurvey();
+    printf("OK survey started\n");
   } else if (line[0]) {
     printf("ERR unknown command\n");
   }

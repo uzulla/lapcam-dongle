@@ -60,6 +60,34 @@ run = """
 ssh -t $BUILD_HOST "uv run ~/lapcam-dongle/tools/set-wifi.py --port $SERIAL_PORT"
 """
 
+[tasks."car:list"]
+description = "Car profiles in the firmware"
+depends = ["fw:sync"]
+run = """
+ssh $BUILD_HOST "python3 ~/lapcam-dongle/tools/serial-log.py $SERIAL_PORT 1.5 car-list" | grep -a -o 'CAR .*'
+"""
+
+[tasks."car:set"]
+description = "Use a car profile (listen only): mise run car:set -- mazda-nc"
+depends = ["fw:sync"]
+run = """
+ssh $BUILD_HOST "python3 ~/lapcam-dongle/tools/serial-log.py $SERIAL_PORT 1.5 'car-set $1'" | grep -a -E '^(OK|ERR)'
+"""
+
+[tasks."car:clear"]
+description = "No car profile: OBD-II polling"
+depends = ["fw:sync"]
+run = """
+ssh $BUILD_HOST "python3 ~/lapcam-dongle/tools/serial-log.py $SERIAL_PORT 1.5 car-clear" | grep -a -E '^(OK|ERR)'
+"""
+
+[tasks."can:survey"]
+description = "List the CAN ids on the car's bus (listens for 3 s, transmits nothing)"
+depends = ["fw:sync"]
+run = """
+ssh $BUILD_HOST "python3 ~/lapcam-dongle/tools/serial-log.py $SERIAL_PORT 5 can-survey" | grep -a -o 'SURVEY .*'
+"""
+
 [tasks."ble:status"]
 description = "Show RaceBox / OBD / Wi-Fi state over BLE (first 60 s after boot)"
 run = "uv run tools/ble-config.py status"

@@ -35,6 +35,10 @@ uint32_t requestIdFor(uint32_t responseId, bool ext);
 // Request for one PID, padded to 8 bytes. `id` 0 = functional (all ECUs: 7DF / 18DB33F1).
 CanFrame buildRequest(uint8_t pid, bool ext, uint32_t id);
 
+// Appends `milli` / 1000 rounded to `decimals` places at buf[n]. Returns the new length, or 0 if it
+// does not fit in `size`.
+size_t appendFixed(char* buf, size_t size, size_t n, int64_t milli, int decimals);
+
 // How often a PID is asked for. Each cycle asks for every Fast PID and one of the others
 // (three Medium, then one Slow, and so on).
 enum class Tier : uint8_t { Fast, Medium, Slow };
@@ -90,6 +94,8 @@ class Engine {
   bool ext() const { return ext_; }
   uint32_t ecuId() const { return respId_; }  // 0 until an ECU has answered
   bool supported(uint8_t pid) const;
+  // PIDs 0x01-0x60 the ECU says it has: bit 7 of byte 0 = PID 0x01.
+  const uint8_t* supportMask() const { return sup_; }
   uint32_t responses() const { return responses_; }
   uint32_t timeouts() const { return timeoutsTotal_; }
 

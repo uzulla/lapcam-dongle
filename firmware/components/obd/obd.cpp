@@ -296,7 +296,7 @@ bool Engine::valueMilli(uint8_t pid, uint32_t nowMs, int64_t& out) const {
 }
 
 // Appends `milli` / 1000 rounded to `decimals` places. Returns the new length, or 0 if it does not fit.
-static size_t appendFixed(char* buf, size_t size, size_t n, int64_t milli, int decimals) {
+size_t appendFixed(char* buf, size_t size, size_t n, int64_t milli, int decimals) {
   int64_t scale = 1;
   for (int i = decimals; i < 3; i++) scale *= 10;
   int64_t r = (milli >= 0 ? milli + scale / 2 : milli - scale / 2) / scale;

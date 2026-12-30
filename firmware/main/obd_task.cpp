@@ -1,8 +1,11 @@
-// OBD-II over the WiCAN OBD's CAN transceiver: moves frames between the TWAI controller and
-// obd::Engine (components/obd, which decides what to ask and reads the answers), and broadcasts
-// the result as one JSON datagram per poll cycle.
+// The car side, over the WiCAN OBD's CAN transceiver. Two ways to get values, chosen by `car-set`:
+//  - With a car profile (components/obd/signals.h): only listen to the frames the car broadcasts
+//    by itself and decode them. Nothing is ever transmitted.
+//  - Without one: OBD-II polling. Frames move between the TWAI controller and obd::Engine, which
+//    decides what to ask and reads the answers.
+// Either way the result goes out as JSON datagrams on the OBD port.
 //
-// The dongle is a guest on the car's bus:
+// When polling, the dongle is a guest on the car's bus:
 //  - It first listens without transmitting (not even acknowledgements). If the bus is busy at
 //    another bitrate it stays silent; sending there would disturb the car's own traffic.
 //  - It only ever sends service 01 requests (read current data), one at a time.
@@ -24,8 +27,10 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
+#include "nvs.h"
 #include "obd.h"
 #include "sdkconfig.h"
+#include "signals.h"
 
 static const char* TAG = "obd";
 
@@ -37,6 +42,9 @@ static constexpr adc_channel_t kBattChannel = ADC_CHANNEL_4;  // GPIO4, behind a
 static constexpr int kBattMul = 116, kBattDiv = 16;
 
 static constexpr uint32_t kListenMs = 300;
+// With a profile: one datagram every 40 ms (25 a second, like the RaceBox).
+static constexpr uint32_t kProfileSendMs = 40;
+static constexpr uint32_t kSurveyMs = 3000;
 static constexpr uint32_t kRetryMinMs = 1000, kRetryMaxMs = 8000;
 
 // ---------------------------------------------------------------------------
@@ -48,8 +56,15 @@ static std::atomic<uint32_t> canFrames{0}, busErrors{0}, rxOverflow{0};
 static std::atomic<uint32_t> responses{0}, timeouts{0}, messages{0};
 static std::atomic<int> battMv{-1};
 
+// The car profile in use, nullptr = OBD-II polling. Read by the interrupt as well.
+static std::atomic<const obd::Profile*> profile{nullptr};
+// Bumped when the profile changes or a survey is asked for: whatever the task is doing, it returns to its main loop.
+static std::atomic<uint32_t> interrupts{0};
+static std::atomic<bool> surveyRequested{false};
+
 app::ObdStatus app::obdStatus() {
-  return {state, ecuId, canFrames, busErrors, responses, timeouts, messages, battMv};
+  const obd::Profile* p = profile;
+  return {state, ecuId, canFrames, busErrors, responses, timeouts, messages, battMv, p ? p->name : ""};
 }
 
 const char* app::obdStateName(ObdState s) {
@@ -117,6 +132,35 @@ struct Event {
 };
 static QueueHandle_t events;
 
+// Survey: every id seen while listening, with how often and its latest bytes.
+struct SurveyEntry {
+  uint32_t id;
+  bool ext;
+  uint8_t len;
+  uint8_t data[8];
+  uint32_t count;
+};
+static constexpr size_t kSurveyMax = 96;
+static SurveyEntry survey[kSurveyMax];
+static size_t surveyCount;
+static uint32_t surveyDropped;
+static std::atomic<bool> surveying{false};
+
+static void surveyAdd(uint32_t id, bool ext, const uint8_t* data, uint8_t len) {
+  size_t i = 0;
+  while (i < surveyCount && (survey[i].id != id || survey[i].ext != ext)) i++;
+  if (i == surveyCount) {
+    if (surveyCount == kSurveyMax) {
+      surveyDropped++;
+      return;
+    }
+    survey[surveyCount++] = {id, ext, 0, {}, 0};
+  }
+  survey[i].len = len;
+  memcpy(survey[i].data, data, len);
+  survey[i].count++;
+}
+
 static bool post(const Event& ev) {
   BaseType_t woken = pdFALSE;
   if (xQueueSendFromISR(events, &ev, &woken) != pdTRUE) rxOverflow++;
@@ -130,17 +174,27 @@ static bool onRxDone(twai_node_handle_t node, const twai_rx_done_event_data_t*, 
   f.buffer_len = sizeof(data);
   if (twai_node_receive_from_isr(node, &f) != ESP_OK) return false;
   canFrames++;
-  // On many cars the OBD port carries all of the powertrain traffic (thousands of frames a
-  // second). Only answers from ECUs (11-bit 7E8-7EF, 29-bit 18DAF1xx) go on to the task.
   const uint32_t id = f.header.id;
+  const uint8_t len = f.header.dlc < 8 ? f.header.dlc : 8;
   if (f.header.rtr) return false;
-  if (f.header.ide ? (id & 0x1FFFFF00) != 0x18DAF100 : (id & 0x7F8) != 0x7E8) return false;
+  if (surveying) {
+    surveyAdd(id, f.header.ide, data, len);
+    return false;
+  }
+  // On many cars the OBD port carries all of the powertrain traffic (a thousand frames a second
+  // and more). Only what is used goes on to the task: the profile's frames, or answers from ECUs
+  // (11-bit 7E8-7EF, 29-bit 18DAF1xx).
+  if (const obd::Profile* p = profile) {
+    if (f.header.ide || !obd::profileWants(*p, id)) return false;
+  } else if (f.header.ide ? (id & 0x1FFFFF00) != 0x18DAF100 : (id & 0x7F8) != 0x7E8) {
+    return false;
+  }
   Event ev = {};
   ev.type = EvType::Rx;
   ev.frame.id = id;
   ev.frame.ext = f.header.ide;
-  ev.frame.len = f.header.dlc < 8 ? f.header.dlc : 8;
-  memcpy(ev.frame.data, data, ev.frame.len);
+  ev.frame.len = len;
+  memcpy(ev.frame.data, data, len);
   return post(ev);
 }
 
@@ -162,13 +216,13 @@ static bool onError(twai_node_handle_t, const twai_error_event_data_t*, void*) {
   return false;
 }
 
-static twai_node_handle_t openNode(bool listenOnly) {
+static twai_node_handle_t openNode(uint32_t bitrate, bool listenOnly) {
   twai_onchip_node_config_t cfg = {};
   cfg.io_cfg.tx = kCanTx;
   cfg.io_cfg.rx = kCanRx;
   cfg.io_cfg.quanta_clk_out = GPIO_NUM_NC;
   cfg.io_cfg.bus_off_indicator = GPIO_NUM_NC;
-  cfg.bit_timing.bitrate = CONFIG_DONGLE_CAN_BITRATE;
+  cfg.bit_timing.bitrate = bitrate;
   // A request that is not acknowledged is tried twice more, then reported as failed.
   cfg.fail_retry_cnt = 2;
   cfg.tx_queue_depth = 2;
@@ -198,7 +252,7 @@ enum class Bus { Silent, Alive, WrongBitrate };
 // Listens for kListenMs without sending anything.
 static Bus listen() {
   const uint32_t frames0 = canFrames, errors0 = busErrors;
-  twai_node_handle_t node = openNode(true);
+  twai_node_handle_t node = openNode(CONFIG_DONGLE_CAN_BITRATE, true);
   vTaskDelay(pdMS_TO_TICKS(kListenMs));
   closeNode(node);
   if (canFrames != frames0) return Bus::Alive;
@@ -207,20 +261,91 @@ static Bus listen() {
 
 static obd::Engine engine;
 
+static uint32_t seq = 0;
+
+// `survey`: listens for kSurveyMs and prints every id seen, to find out what a car broadcasts.
+static void runSurvey() {
+  const obd::Profile* p = profile;
+  const uint32_t bitrate = p ? p->bitrate : CONFIG_DONGLE_CAN_BITRATE;
+  const uint32_t frames0 = canFrames, errors0 = busErrors;
+  surveyCount = 0;
+  surveyDropped = 0;
+  surveying = true;
+  twai_node_handle_t node = openNode(bitrate, true);
+  vTaskDelay(pdMS_TO_TICKS(kSurveyMs));
+  closeNode(node);
+  surveying = false;
+  for (size_t i = 0; i < surveyCount; i++) {
+    const SurveyEntry& e = survey[i];
+    char hex[3 * 8 + 1] = "";
+    for (int k = 0; k < e.len; k++) snprintf(hex + 3 * k, 4, " %02X", e.data[k]);
+    printf("SURVEY id=%0*lX hz=%.1f len=%d data=%s\n", e.ext ? 8 : 3, static_cast<unsigned long>(e.id),
+           e.count * 1000.0 / kSurveyMs, e.len, hex);
+  }
+  printf("SURVEY done bitrate=%lu ids=%u more_ids=%lu frames=%lu bus_errors=%lu\n",
+         static_cast<unsigned long>(bitrate), static_cast<unsigned>(surveyCount),
+         static_cast<unsigned long>(surveyDropped), static_cast<unsigned long>(canFrames - frames0),
+         static_cast<unsigned long>(busErrors - errors0));
+}
+
+// With a profile: listens (never transmits) and sends the decoded values every kProfileSendMs.
+// Returns when the profile changes or a survey is asked for.
+static void follow(const obd::Profile& p) {
+  const uint32_t mark = interrupts;
+  obd::Decoder decoder(p);
+  twai_node_handle_t node = openNode(p.bitrate, true);
+  uint32_t sentAt = nowMs();
+  uint32_t errors0 = busErrors, checkedAt = sentAt;
+  bool wrongBitrate = false;
+  ESP_LOGI(TAG, "following %s (%s), listen only", p.name, p.title);
+  while (interrupts == mark) {
+    Event ev;
+    if (xQueueReceive(events, &ev, pdMS_TO_TICKS(kProfileSendMs)) == pdTRUE) {
+      const uint32_t now = nowMs();
+      do {
+        if (ev.type == EvType::Rx) decoder.onFrame(ev.frame, now);
+      } while (xQueueReceive(events, &ev, 0) == pdTRUE);
+    }
+    const uint32_t now = nowMs();
+    if (now - sentAt < kProfileSendMs) continue;
+    sentAt = now;
+    readBatt();
+    if (decoder.fresh(now)) {
+      static char json[768];
+      const size_t n = decoder.toJson(now, seq++, battMv, json, sizeof(json));
+      if (n) {
+        app::sendUdp(CONFIG_DONGLE_OBD_UDP_PORT, json, n);
+        messages++;
+      }
+      setState(app::ObdState::Running);
+      wrongBitrate = false;
+    } else {
+      // Bus errors with none of the profile's frames: most likely another bitrate.
+      if (now - checkedAt >= 1000) {
+        wrongBitrate = busErrors - errors0 > 10;
+        errors0 = busErrors;
+        checkedAt = now;
+      }
+      setState(wrongBitrate ? app::ObdState::WrongBitrate : app::ObdState::Listening);
+    }
+  }
+  closeNode(node);
+}
+
 // Polls until the engine gives up (nobody answers, or the ECU went away).
 // Returns true if an ECU answered at some point.
 static bool poll() {
   static uint8_t txData[8];
   static twai_frame_t txFrame;
-  static uint32_t seq = 0;
-  twai_node_handle_t node = openNode(false);
+  const uint32_t mark = interrupts;
+  twai_node_handle_t node = openNode(CONFIG_DONGLE_CAN_BITRATE, false);
   engine.start();
   bool found = false;
   bool txBusy = false;
   uint32_t txAt = 0;
   uint32_t responses0 = engine.responses(), timeouts0 = engine.timeouts();
 
-  while (!engine.stopped()) {
+  while (!engine.stopped() && interrupts == mark) {
     uint32_t now = nowMs();
     engine.tick(now);
     obd::CanFrame req;
@@ -243,8 +368,10 @@ static bool poll() {
       found = true;
       ecuId = engine.ecuId();
       setState(app::ObdState::Running);
-      ESP_LOGI(TAG, "ECU %lX (%d-bit ids, %d bit/s)", static_cast<unsigned long>(engine.ecuId()),
-               engine.ext() ? 29 : 11, CONFIG_DONGLE_CAN_BITRATE);
+      const uint8_t* m = engine.supportMask();
+      ESP_LOGI(TAG, "ECU %lX (%d-bit ids, %d bit/s), PIDs 01-60: %02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X",
+               static_cast<unsigned long>(engine.ecuId()), engine.ext() ? 29 : 11, CONFIG_DONGLE_CAN_BITRATE,
+               m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11]);
     }
     if (engine.takeCycle()) {
       static char json[512];
@@ -306,8 +433,14 @@ static bool poll() {
 static void obdTask(void*) {
   uint32_t retryMs = kRetryMinMs;
   for (;;) {
+    if (surveyRequested.exchange(false)) runSurvey();
     setState(app::ObdState::Listening);
     readBatt();
+    if (const obd::Profile* p = profile) {
+      follow(*p);
+      continue;
+    }
+    const uint32_t mark = interrupts;
     const Bus bus = listen();
     if (bus == Bus::WrongBitrate) {
       setState(app::ObdState::WrongBitrate);
@@ -318,7 +451,7 @@ static void obdTask(void*) {
       setState(app::ObdState::NoAnswer);
     }
     // Wait before trying again, longer each time on a silent bus (a parked car should be left to sleep).
-    for (uint32_t waited = 0; waited < retryMs; waited += 250) {
+    for (uint32_t waited = 0; waited < retryMs && interrupts == mark; waited += 250) {
       vTaskDelay(pdMS_TO_TICKS(250));
       readBatt();
     }
@@ -326,11 +459,47 @@ static void obdTask(void*) {
   }
 }
 
+// The profile name is kept in NVS (namespace "car", key "name"); none = OBD-II polling.
+const char* app::carSet(const char* name) {
+  const obd::Profile* p = nullptr;
+  if (name[0] && !(p = obd::findProfile(name))) return "unknown car (see car-list)";
+  nvs_handle_t h;
+  if (nvs_open("car", NVS_READWRITE, &h) != ESP_OK) return "nvs open failed";
+  const bool ok = (name[0] ? nvs_set_str(h, "name", name) : nvs_erase_all(h)) == ESP_OK && nvs_commit(h) == ESP_OK;
+  nvs_close(h);
+  if (!ok) return "nvs write failed";
+  profile = p;
+  interrupts++;
+  return nullptr;
+}
+
+void app::carList() {
+  for (size_t i = 0; i < obd::kProfileCount; i++) {
+    printf("CAR %s\t%s\t%lu bit/s\t%u values\n", obd::kProfiles[i].name, obd::kProfiles[i].title,
+           static_cast<unsigned long>(obd::kProfiles[i].bitrate), static_cast<unsigned>(obd::kProfiles[i].count));
+  }
+}
+
+void app::canSurvey() {
+  surveyRequested = true;
+  interrupts++;
+}
+
 void app::obdStart() {
+  nvs_handle_t h;
+  if (nvs_open("car", NVS_READONLY, &h) == ESP_OK) {
+    char name[32];
+    size_t len = sizeof(name);
+    if (nvs_get_str(h, "name", name, &len) == ESP_OK) {
+      profile = obd::findProfile(name);
+      if (!profile.load()) ESP_LOGW(TAG, "saved car \"%s\" is not in this firmware: OBD-II polling", name);
+    }
+    nvs_close(h);
+  }
   gpio_reset_pin(kCanStandby);
   gpio_set_direction(kCanStandby, GPIO_MODE_OUTPUT);
   gpio_set_level(kCanStandby, 0);
-  events = xQueueCreate(32, sizeof(Event));
+  events = xQueueCreate(64, sizeof(Event));
   initBatt();
   xTaskCreate(obdTask, "obd", 4096, nullptr, 9, nullptr);
 }

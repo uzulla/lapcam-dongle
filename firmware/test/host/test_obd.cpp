@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "obd.h"
+#include "signals.h"
 #include "unity.h"
 
 using obd::CanFrame;
@@ -315,6 +316,91 @@ static void test_negative_response_and_pending() {
   TEST_ASSERT_FALSE(e.takeCycle());
 }
 
+static void test_profile_mazda_nc() {
+  const obd::Profile* p = obd::findProfile("mazda-nc");
+  TEST_ASSERT_NOT_NULL(p);
+  TEST_ASSERT_NULL(obd::findProfile("no-such-car"));
+  TEST_ASSERT_TRUE(p->count <= obd::Decoder::kMaxSignals);
+  TEST_ASSERT_TRUE(obd::profileWants(*p, 0x201));
+  TEST_ASSERT_TRUE(obd::profileWants(*p, 0x4B0));
+  TEST_ASSERT_FALSE(obd::profileWants(*p, 0x200));
+
+  obd::Decoder d(*p);
+  uint32_t now = 1000;
+  TEST_ASSERT_FALSE(d.fresh(now));
+  // 3250 rpm, 123.4 km/h, pedal 45.5 %
+  d.onFrame(frame(0x201, false, {0x32, 0xC8, 0x00, 0x00, 0x57, 0x44, 0x5B, 0xFF}), now);
+  // Brake: at rest (102), just after releasing (99: clamped to 0), pressed, beyond the scale.
+  d.onFrame(frame(0x085, false, {0x00, 0x63}), now);
+  int64_t v;
+  TEST_ASSERT_TRUE(d.valueMilli("brake_pct", now, v));
+  TEST_ASSERT_EQUAL(0, v);
+  d.onFrame(frame(0x085, false, {0x01, 0x60}), now);  // 352 -> 50 %
+  TEST_ASSERT_TRUE(d.valueMilli("brake_pct", now, v));
+  TEST_ASSERT_EQUAL(50000, v);
+  d.onFrame(frame(0x085, false, {0x03, 0xE8}), now);
+  TEST_ASSERT_TRUE(d.valueMilli("brake_pct", now, v));
+  TEST_ASSERT_EQUAL(100000, v);
+  d.onFrame(frame(0x085, false, {0x01, 0x60}), now);
+  // Steering: signed, left is negative.
+  d.onFrame(frame(0x081, false, {0x00, 0xEF, 0xFF, 0x38}), now);
+  TEST_ASSERT_TRUE(d.valueMilli("steer_raw", now, v));
+  TEST_ASSERT_EQUAL(-200000, v);
+  // Wheels: 0, 50.0, 100.0, 123.4 km/h.
+  d.onFrame(frame(0x4B0, false, {0x27, 0x10, 0x3A, 0x98, 0x4E, 0x20, 0x57, 0x44}), now);
+  // A frame of another car's layout (extended id) and a frame too short for its signals change nothing.
+  d.onFrame(frame(0x201, true, {0, 0, 0, 0, 0, 0, 0, 0}), now);
+  CanFrame shortFrame = frame(0x201, false, {0x00, 0x00, 0x00});
+  shortFrame.len = 3;
+  d.onFrame(shortFrame, now);
+  TEST_ASSERT_TRUE(d.valueMilli("rpm", now, v));
+  TEST_ASSERT_EQUAL(0, v);  // the two bytes that are there are used
+  TEST_ASSERT_TRUE(d.valueMilli("speed_kmh", now, v));
+  TEST_ASSERT_EQUAL(123400, v);
+  d.onFrame(frame(0x201, false, {0x32, 0xC8, 0x00, 0x00, 0x57, 0x44, 0x5B, 0xFF}), now);
+
+  char json[768];
+  const size_t n = d.toJson(now, 3, 14100, json, sizeof(json));
+  TEST_ASSERT_EQUAL(strlen(json), n);
+  TEST_ASSERT_EQUAL_STRING(
+      "{\"type\":\"obd\",\"seq\":3,\"proto\":\"can11/500\",\"car\":\"mazda-nc\",\"rpm\":3250,"
+      "\"speed_kmh\":123.4,\"pedal_pct\":45.5,\"brake_pct\":50.0,\"steer_raw\":-200,"
+      "\"wheel_fl_kmh\":0.0,\"wheel_fr_kmh\":50.0,\"wheel_rl_kmh\":100.0,\"wheel_rr_kmh\":123.4,"
+      "\"batt_v\":14.1}",
+      json);
+  TEST_ASSERT_EQUAL(0, d.toJson(now, 3, 14100, json, n));
+
+  // Values that stop coming drop out one by one; then nothing is fresh.
+  now += obd::Decoder::kStaleMs - 100;
+  d.onFrame(frame(0x240, false, {0x80, 0x82, 0x00, 0x00, 0x1E}), now);
+  now += 200;
+  TEST_ASSERT_TRUE(d.fresh(now));
+  TEST_ASSERT_FALSE(d.valueMilli("rpm", now, v));
+  TEST_ASSERT_GREATER_THAN(0, d.toJson(now, 4, -1, json, sizeof(json)));
+  TEST_ASSERT_EQUAL_STRING(
+      "{\"type\":\"obd\",\"seq\":4,\"proto\":\"can11/500\",\"car\":\"mazda-nc\",\"load_pct\":50.2,"
+      "\"coolant_c\":90,\"intake_c\":-10}",
+      json);
+  now += obd::Decoder::kStaleMs;
+  TEST_ASSERT_FALSE(d.fresh(now));
+}
+
+// Every profile fits the decoder and the datagram, with every value at its widest.
+static void test_profiles_fit() {
+  for (size_t i = 0; i < obd::kProfileCount; i++) {
+    const obd::Profile& p = obd::kProfiles[i];
+    TEST_ASSERT_TRUE(p.count <= obd::Decoder::kMaxSignals);
+    obd::Decoder d(p);
+    for (size_t k = 0; k < p.count; k++) {
+      d.onFrame(frame(p.signals[k].id, false, {0x80, 0x00, 0x80, 0x00, 0x80, 0x00, 0x80, 0x00}), 0);
+    }
+    char json[768];
+    const size_t n = d.toJson(0, 4000000000u, 65000, json, sizeof(json));
+    TEST_ASSERT_GREATER_THAN(0, n);
+    TEST_ASSERT_LESS_THAN(700, n);
+  }
+}
+
 int main() {
   UNITY_BEGIN();
   RUN_TEST(test_parse_response);
@@ -325,5 +411,7 @@ int main() {
   RUN_TEST(test_ecu_goes_away);
   RUN_TEST(test_one_pid_stops_answering);
   RUN_TEST(test_negative_response_and_pending);
+  RUN_TEST(test_profile_mazda_nc);
+  RUN_TEST(test_profiles_fit);
   return UNITY_END();
 }
