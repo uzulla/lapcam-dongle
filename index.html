@@ -114,7 +114,7 @@
 
 <section>
   <h2>Wi-Fi 接続先（NVS）</h2>
-  <p class="muted" style="margin:0 0 8px;font-size:14px">lapcam と同じネットワークを登録します。8 件まで覚え、その場で見つかった中でいちばん電波の強いものに繋ぎます。</p>
+  <p class="muted" style="margin:0 0 8px;font-size:14px">lapcam と同じネットワークを登録します（8 件まで）。上にあるものほど優先で、見つかった中でいちばん上のものに繋ぎます。繋がったら、切れるまでそのまま使い続けます。</p>
   <ul class="nets" id="nets"><li class="muted">—</li></ul>
   <label for="ssid">SSID</label>
   <input id="ssid" autocapitalize="off" autocomplete="off">
@@ -335,10 +335,18 @@ function showNets() {
   ul.innerHTML = '';
   if (!nets) { ul.innerHTML = '<li class="muted">—</li>'; return; }
   if (!nets.length) { ul.innerHTML = '<li class="muted">登録なし</li>'; return; }
-  for (const n of nets) {
+  nets.forEach((n, i) => {
     const li = document.createElement('li');
     const using = n.ssid === wifiSsid ? ' <span class="ok">使用中</span>' : '';
-    li.innerHTML = `<span>${esc(n.ssid)}${using}${n.open ? ' <span class="muted">パスフレーズなし</span>' : ''}</span>`;
+    li.innerHTML = `<span><span class="muted">${i + 1}.</span> ${esc(n.ssid)}${using}${n.open ? ' <span class="muted">パスフレーズなし</span>' : ''}</span><span class="row"></span>`;
+    const up = document.createElement('button');
+    up.textContent = '↑';
+    up.title = '優先順位を上げる';
+    up.disabled = i === 0;
+    up.onclick = async () => {
+      try { await command(`wifi-up\t${n.ssid}`); await command('wifi-list'); }
+      catch (e) { log(`並べ替えに失敗: ${e.message}`); }
+    };
     const del = document.createElement('button');
     del.textContent = '削除';
     del.onclick = async () => {
@@ -346,9 +354,9 @@ function showNets() {
       try { await command(`wifi-del\t${n.ssid}`); await command('wifi-list'); }
       catch (e) { log(`削除に失敗: ${e.message}`); }
     };
-    li.appendChild(del);
+    li.lastChild.append(up, del);
     ul.appendChild(li);
-  }
+  });
 }
 
 function onLine(line) {
@@ -421,7 +429,7 @@ $('setwifi').onclick = async () => {
     else await gatt(() => ch.wifi.writeValueWithResponse(enc.encode(`${ssid}\t${pass}`)));
     await command('wifi-list');
     $('ssid').value = ''; $('pass').value = '';
-    $('wifi_msg').textContent = `"${ssid}" を登録しました。繋がると上の「状態」に IP が出ます`;
+    $('wifi_msg').textContent = `"${ssid}" を登録しました（新しいものは一覧の最後に入ります）`;
     log(`Wi-Fi "${ssid}" を登録`);
   } catch (e) {
     $('wifi_msg').textContent = `失敗: ${e.message}（SSID は 32 バイト、パスフレーズは 64 バイトまで。最大 8 件）`;
@@ -438,6 +446,11 @@ function demoCommand(line) {
   else if (line.startsWith('car-set ')) { demoCar = line.slice(8); say(`OK car ${demoCar}`, 50); }
   else if (line === 'car-clear') { demoCar = ''; say('OK car (none)', 50); }
   else if (line === 'wifi-list') { demoNets.forEach((n, i) => say(`WIFI\t${n.ssid}\t${n.open ? 'open' : 'secured'}`, 40 + i)); say('OK wifi-list', 60); }
+  else if (line.startsWith('wifi-up\t')) {
+    const i = demoNets.findIndex(n => n.ssid === line.slice(8));
+    if (i > 0) demoNets.splice(i - 1, 2, demoNets[i], demoNets[i - 1]);
+    say('OK wifi raised', 30);
+  }
   else if (line.startsWith('wifi-del\t')) { demoNets = demoNets.filter(n => n.ssid !== line.slice(9)); say('OK wifi deleted', 30); }
   else if (line === 'can-survey') {
     say('OK survey started', 50);
