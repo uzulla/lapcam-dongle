@@ -1,0 +1,39 @@
+menu "lapcam-dongle"
+
+config DONGLE_RACEBOX_UDP_PORT
+    int "UDP port for the RaceBox and status datagrams"
+    default 5005
+    help
+        Same port and datagrams as esp32-racebox, so lapcam's osd-feed needs no change for the RaceBox.
+
+config DONGLE_OBD_UDP_PORT
+    int "UDP port for the OBD datagrams"
+    default 5006
+    help
+        Not the RaceBox port: lapcam's osd-feed keeps only the newest datagram of a port, so two
+        streams on one port would hide each other.
+
+config DONGLE_CAN_BITRATE
+    int "CAN bitrate of the car's OBD-II port (bit/s)"
+    default 500000
+    help
+        500000 for nearly every car (ISO 15765-4); a few use 250000. The dongle listens first and
+        does not transmit if the bus is busy at another bitrate.
+
+config DONGLE_RACEBOX_NAME_FILTER
+    string "Only connect to RaceBox devices whose name contains this (e.g. serial number)"
+    default ""
+    help
+        Empty matches any device whose name starts with "RaceBox ".
+
+config DONGLE_CPU_MIN_MHZ
+    int "Minimum CPU frequency for dynamic frequency scaling (MHz)"
+    default 80
+    help
+        One of 40, 80, 160. The maximum is the default CPU frequency.
+
+config DONGLE_CONFIG_WINDOW_S
+    int "Seconds after boot during which the BLE config service is advertised"
+    default 60
+
+endmenu

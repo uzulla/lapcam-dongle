@@ -1,0 +1,69 @@
+# The firmware is built and flashed on the host that has ESP-IDF and the WiCAN on USB (default: wvx).
+#   mise run fw:test      # protocol unit tests (on the build host)
+#   mise run fw:flash     # build and flash
+#   mise run fw:log       # serial console for 10 s
+#   mise run wifi:set     # save the Wi-Fi network to the dongle over USB (prompts)
+
+[env]
+BUILD_HOST = "{{ get_env(name='BUILD_HOST', default='wvx') }}"
+IDF_EXPORT = "~/esp/esp-idf-v6.1/export.sh"
+# The ESP32-C3's own USB port. ttyACM numbers change when it re-enumerates; this name does not.
+SERIAL_PORT = "{{ get_env(name='SERIAL_PORT', default='/dev/serial/by-id/usb-Espressif_USB_JTAG_serial_debug_unit_*-if00') }}"
+
+[tasks."fw:sync"]
+description = "rsync firmware/ and tools/ to $BUILD_HOST:lapcam-dongle/"
+run = """
+rsync -a --delete --exclude 'build*' --exclude sdkconfig --exclude sdkconfig.old \
+  --exclude managed_components --exclude tools firmware/ $BUILD_HOST:lapcam-dongle/
+rsync -a --delete tools/ $BUILD_HOST:lapcam-dongle/tools/
+"""
+
+[tasks."fw:test"]
+description = "Host unit tests (RaceBox parser, OBD poller) on $BUILD_HOST"
+depends = ["fw:sync"]
+run = """
+ssh $BUILD_HOST ". $IDF_EXPORT >/dev/null 2>&1; cd ~/lapcam-dongle && cmake -S test/host -B test/host/build >/dev/null \
+  && cmake --build test/host/build && test/host/build/test_racebox && test/host/build/test_obd"
+"""
+
+[tasks."fw:build"]
+description = "Build on $BUILD_HOST"
+depends = ["fw:sync"]
+run = """
+ssh $BUILD_HOST ". $IDF_EXPORT >/dev/null 2>&1; cd ~/lapcam-dongle && IDF_TARGET=esp32c3 idf.py build"
+"""
+
+[tasks."fw:flash"]
+description = "Build and flash to $SERIAL_PORT on $BUILD_HOST"
+depends = ["fw:sync"]
+run = """
+ssh $BUILD_HOST ". $IDF_EXPORT >/dev/null 2>&1; cd ~/lapcam-dongle && IDF_TARGET=esp32c3 idf.py -p $SERIAL_PORT build flash"
+"""
+
+[tasks."fw:log"]
+description = "Serial console for 10 s"
+depends = ["fw:sync"]
+run = """
+ssh $BUILD_HOST "python3 ~/lapcam-dongle/tools/serial-log.py $SERIAL_PORT 10"
+"""
+
+[tasks."fw:ap"]
+description = "Show the soft-AP SSID/password of the last build (new on every build)"
+run = """
+ssh $BUILD_HOST "cat ~/lapcam-dongle/build/esp-idf/main/ap_credentials.h"
+"""
+
+[tasks."wifi:set"]
+description = "Save Wi-Fi SSID/password to the dongle over USB (prompts; needs uv on $BUILD_HOST)"
+depends = ["fw:sync"]
+run = """
+ssh -t $BUILD_HOST "uv run ~/lapcam-dongle/tools/set-wifi.py --port $SERIAL_PORT"
+"""
+
+[tasks."ble:status"]
+description = "Show RaceBox / OBD / Wi-Fi state over BLE (first 60 s after boot)"
+run = "uv run tools/ble-config.py status"
+
+[tasks."ble:wifi-set"]
+description = "Set Wi-Fi SSID/password over BLE (prompts)"
+run = "uv run tools/ble-config.py wifi-set"

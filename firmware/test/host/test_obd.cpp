@@ -1,0 +1,329 @@
+// Host tests for components/obd: a fake ECU answers the Engine's requests.
+#include <string.h>
+
+#include <map>
+#include <string>
+#include <vector>
+
+#include "obd.h"
+#include "unity.h"
+
+using obd::CanFrame;
+using obd::Engine;
+
+void setUp() {}
+void tearDown() {}
+
+static CanFrame frame(uint32_t id, bool ext, std::vector<uint8_t> data) {
+  CanFrame f = {};
+  f.id = id;
+  f.ext = ext;
+  f.len = 8;
+  memcpy(f.data, data.data(), data.size());
+  return f;
+}
+
+// An ECU with a table of PID -> answer bytes. PIDs 0x00/0x20/0x40 are derived from the table.
+struct FakeEcu {
+  uint32_t respId = 0x7E8;
+  bool ext = false;
+  std::map<uint8_t, std::vector<uint8_t>> pids;
+  bool alive = true;
+  std::vector<uint8_t> asked;
+
+  std::vector<uint8_t> mask(uint8_t base) const {
+    std::vector<uint8_t> m(4, 0);
+    for (const auto& [pid, _] : pids) {
+      if (pid > base && pid <= base + 0x20) m[(pid - base - 1) / 8] |= 0x80 >> ((pid - base - 1) % 8);
+    }
+    // The last bit says "the next range exists".
+    for (const auto& [pid, _] : pids) {
+      if (pid > base + 0x20) m[3] |= 0x01;
+    }
+    return m;
+  }
+
+  // Returns true and fills `out` if this ECU answers `req`.
+  bool answer(const CanFrame& req, CanFrame& out) {
+    if (!alive || req.ext != ext) return false;
+    const uint32_t functional = ext ? 0x18DB33F1 : 0x7DF;
+    if (req.id != functional && req.id != obd::requestIdFor(respId, ext)) return false;
+    if (req.data[0] != 2 || req.data[1] != 1) return false;
+    const uint8_t pid = req.data[2];
+    asked.push_back(pid);
+    std::vector<uint8_t> body;
+    if (pid % 0x20 == 0) {
+      body = mask(pid);
+    } else if (pids.count(pid)) {
+      body = pids[pid];
+    } else {
+      return false;
+    }
+    std::vector<uint8_t> d = {static_cast<uint8_t>(2 + body.size()), 0x41, pid};
+    d.insert(d.end(), body.begin(), body.end());
+    out = frame(respId, ext, d);
+    return true;
+  }
+};
+
+// Runs the engine against the ECUs for `ms` milliseconds (1 ms steps, answers after 5 ms).
+// Returns the number of completed cycles.
+static int run(Engine& e, std::vector<FakeEcu*> ecus, uint32_t& now, uint32_t ms) {
+  int cycles = 0;
+  std::vector<std::pair<uint32_t, CanFrame>> pending;
+  for (const uint32_t end = now + ms; now < end; now++) {
+    e.tick(now);
+    CanFrame tx;
+    if (e.nextTx(now, tx)) {
+      TEST_ASSERT_EQUAL(8, tx.len);
+      for (FakeEcu* ecu : ecus) {
+        CanFrame rx;
+        if (ecu->answer(tx, rx)) pending.push_back({now + 5, rx});
+      }
+    }
+    for (size_t i = 0; i < pending.size();) {
+      if (pending[i].first <= now) {
+        e.onRx(pending[i].second, now);
+        pending.erase(pending.begin() + i);
+      } else {
+        i++;
+      }
+    }
+    if (e.takeCycle()) cycles++;
+  }
+  return cycles;
+}
+
+static FakeEcu typicalEcu() {
+  FakeEcu ecu;
+  ecu.pids[0x0C] = {0x32, 0xC8};  // (0x32C8)/4 = 3250 rpm
+  ecu.pids[0x11] = {0x73};        // 115*100/255 = 45.1 %
+  ecu.pids[0x49] = {0xFF};        // 100 %
+  ecu.pids[0x0D] = {0x7B};        // 123 km/h
+  ecu.pids[0x04] = {0x80};        // 50.2 %
+  ecu.pids[0x05] = {0x82};        // 90 C
+  ecu.pids[0x0F] = {0x1E};        // -10 C
+  ecu.pids[0x42] = {0x36, 0x1A};  // 13.85 V
+  return ecu;
+}
+
+static void test_parse_response() {
+  obd::Response r;
+  TEST_ASSERT_TRUE(obd::parseResponse(frame(0x7E8, false, {0x04, 0x41, 0x0C, 0x32, 0xC8}), false, r));
+  TEST_ASSERT_FALSE(r.negative);
+  TEST_ASSERT_EQUAL_HEX8(0x0C, r.pid);
+  TEST_ASSERT_EQUAL(2, r.dataLen);
+  TEST_ASSERT_EQUAL_HEX8(0x32, r.data[0]);
+  TEST_ASSERT_EQUAL_HEX8(0xC8, r.data[1]);
+
+  TEST_ASSERT_TRUE(obd::parseResponse(frame(0x18DAF110, true, {0x03, 0x41, 0x0D, 0x7B}), true, r));
+  TEST_ASSERT_EQUAL_HEX32(0x18DAF110, r.id);
+
+  TEST_ASSERT_TRUE(obd::parseResponse(frame(0x7E8, false, {0x03, 0x7F, 0x01, 0x12}), false, r));
+  TEST_ASSERT_TRUE(r.negative);
+  TEST_ASSERT_EQUAL_HEX8(0x12, r.nrc);
+
+  // Not from an ECU, wrong id format, not service 01, a first frame of a longer message.
+  TEST_ASSERT_FALSE(obd::parseResponse(frame(0x123, false, {0x04, 0x41, 0x0C, 0x32, 0xC8}), false, r));
+  TEST_ASSERT_FALSE(obd::parseResponse(frame(0x7E8, false, {0x04, 0x41, 0x0C, 0x32, 0xC8}), true, r));
+  TEST_ASSERT_FALSE(obd::parseResponse(frame(0x7E8, false, {0x04, 0x49, 0x02, 0x01, 0x00}), false, r));
+  TEST_ASSERT_FALSE(obd::parseResponse(frame(0x7E8, false, {0x10, 0x14, 0x49, 0x02, 0x01}), false, r));
+  // Length byte larger than the frame.
+  CanFrame f = frame(0x7E8, false, {0x06, 0x41, 0x0C, 0x32});
+  f.len = 4;
+  TEST_ASSERT_FALSE(obd::parseResponse(f, false, r));
+}
+
+static void test_request() {
+  CanFrame f = obd::buildRequest(0x0C, false, 0);
+  TEST_ASSERT_EQUAL_HEX32(0x7DF, f.id);
+  TEST_ASSERT_FALSE(f.ext);
+  const uint8_t want[8] = {0x02, 0x01, 0x0C, 0, 0, 0, 0, 0};
+  TEST_ASSERT_EQUAL_HEX8_ARRAY(want, f.data, 8);
+  TEST_ASSERT_EQUAL_HEX32(0x18DB33F1, obd::buildRequest(0x0C, true, 0).id);
+  TEST_ASSERT_EQUAL_HEX32(0x7E0, obd::requestIdFor(0x7E8, false));
+  TEST_ASSERT_EQUAL_HEX32(0x18DA10F1, obd::requestIdFor(0x18DAF110, true));
+}
+
+static void test_polls_and_decodes() {
+  FakeEcu ecu = typicalEcu();
+  Engine e;
+  uint32_t now = 1000;
+  e.start();
+  const int cycles = run(e, {&ecu}, now, 3000);
+  TEST_ASSERT_TRUE(e.running());
+  TEST_ASSERT_FALSE(e.ext());
+  TEST_ASSERT_EQUAL_HEX32(0x7E8, e.ecuId());
+  TEST_ASSERT_GREATER_THAN(20, cycles);
+
+  // Probe, then the ranges the ECU says exist, then only PIDs it has.
+  TEST_ASSERT_EQUAL_HEX8(0x00, ecu.asked[0]);
+  TEST_ASSERT_EQUAL_HEX8(0x20, ecu.asked[1]);
+  TEST_ASSERT_EQUAL_HEX8(0x40, ecu.asked[2]);
+  for (size_t i = 3; i < ecu.asked.size(); i++) TEST_ASSERT_TRUE(ecu.pids.count(ecu.asked[i]));
+  TEST_ASSERT_TRUE(e.supported(0x0C));
+  TEST_ASSERT_TRUE(e.supported(0x49));
+  TEST_ASSERT_FALSE(e.supported(0x0B));
+  TEST_ASSERT_EQUAL(0, e.timeouts());
+
+  // Fast PIDs are asked for every cycle, the others in turn.
+  std::map<uint8_t, int> count;
+  for (size_t i = 3; i < ecu.asked.size(); i++) count[ecu.asked[i]]++;
+  TEST_ASSERT_INT_WITHIN(1, cycles, count[0x0C]);
+  TEST_ASSERT_INT_WITHIN(1, cycles, count[0x11]);
+  TEST_ASSERT_INT_WITHIN(1, cycles, count[0x49]);
+  TEST_ASSERT_GREATER_THAN(count[0x05], count[0x0D]);
+  TEST_ASSERT_GREATER_THAN(0, count[0x05]);
+  TEST_ASSERT_GREATER_THAN(0, count[0x42]);
+
+  int64_t v;
+  TEST_ASSERT_TRUE(e.valueMilli(0x0C, now, v));
+  TEST_ASSERT_EQUAL(3250000, v);
+  TEST_ASSERT_TRUE(e.valueMilli(0x05, now, v));
+  TEST_ASSERT_EQUAL(90000, v);
+  TEST_ASSERT_TRUE(e.valueMilli(0x0F, now, v));
+  TEST_ASSERT_EQUAL(-10000, v);
+  TEST_ASSERT_FALSE(e.valueMilli(0x0B, now, v));
+
+  char json[512];
+  const size_t n = e.toJson(now, 7, 500000, 13840, json, sizeof(json));
+  TEST_ASSERT_EQUAL(strlen(json), n);
+  TEST_ASSERT_EQUAL_STRING(
+      "{\"type\":\"obd\",\"seq\":7,\"proto\":\"can11/500\",\"ecu\":\"7E8\",\"rpm\":3250,"
+      "\"throttle_pct\":45.1,\"pedal_pct\":100.0,\"speed_kmh\":123,\"load_pct\":50.2,"
+      "\"coolant_c\":90,\"intake_c\":-10,\"ecu_v\":13.85,\"batt_v\":13.8}",
+      json);
+  // Too small a buffer: nothing rather than a cut-off object.
+  TEST_ASSERT_EQUAL(0, e.toJson(now, 7, 500000, 13840, json, 100));
+  TEST_ASSERT_EQUAL(0, e.toJson(now, 7, 500000, 13840, json, n));
+  TEST_ASSERT_EQUAL(n, e.toJson(now, 7, 500000, 13840, json, n + 1));
+}
+
+static void test_29bit_and_lowest_id() {
+  FakeEcu engine = typicalEcu();
+  engine.ext = true;
+  engine.respId = 0x18DAF110;
+  FakeEcu gearbox;
+  gearbox.ext = true;
+  gearbox.respId = 0x18DAF118;
+  gearbox.pids[0x0D] = {0x10};
+  Engine e;
+  uint32_t now = 0;
+  e.start();
+  run(e, {&gearbox, &engine}, now, 2000);
+  TEST_ASSERT_TRUE(e.running());
+  TEST_ASSERT_TRUE(e.ext());
+  TEST_ASSERT_EQUAL_HEX32(0x18DAF110, e.ecuId());
+  // After the probe the other ECU is left alone.
+  TEST_ASSERT_EQUAL(1, gearbox.asked.size());
+  int64_t v;
+  TEST_ASSERT_TRUE(e.valueMilli(0x0C, now, v));
+  char json[512];
+  TEST_ASSERT_GREATER_THAN(0, e.toJson(now, 0, 500000, -1, json, sizeof(json)));
+  TEST_ASSERT_NOT_NULL(strstr(json, "\"proto\":\"can29/500\",\"ecu\":\"18DAF110\""));
+  TEST_ASSERT_NULL(strstr(json, "batt_v"));
+}
+
+static void test_nobody_answers() {
+  Engine e;
+  uint32_t now = 0;
+  e.start();
+  TEST_ASSERT_EQUAL(0, run(e, {}, now, 1000));
+  TEST_ASSERT_TRUE(e.stopped());  // tried 11-bit, then 29-bit, then gave up
+  TEST_ASSERT_EQUAL(0, e.ecuId());
+
+  // A frame that nothing acknowledges ends the probe at once.
+  e.start();
+  CanFrame tx;
+  TEST_ASSERT_TRUE(e.nextTx(now, tx));
+  e.onTxFailed(now);
+  TEST_ASSERT_TRUE(e.stopped());
+}
+
+static void test_ecu_goes_away() {
+  FakeEcu ecu = typicalEcu();
+  Engine e;
+  uint32_t now = 0;
+  e.start();
+  run(e, {&ecu}, now, 2000);
+  TEST_ASSERT_TRUE(e.running());
+  ecu.alive = false;
+  run(e, {&ecu}, now, Engine::kTimeoutMs * (Engine::kMaxTimeouts + 1));
+  TEST_ASSERT_TRUE(e.stopped());
+  int64_t v;
+  TEST_ASSERT_FALSE(e.valueMilli(0x0C, now, v));  // nothing stale is kept
+
+  // And comes back.
+  ecu.alive = true;
+  e.start();
+  run(e, {&ecu}, now, 2000);
+  TEST_ASSERT_TRUE(e.running());
+  TEST_ASSERT_TRUE(e.valueMilli(0x0C, now, v));
+}
+
+static void test_one_pid_stops_answering() {
+  FakeEcu ecu = typicalEcu();
+  Engine e;
+  uint32_t now = 0;
+  e.start();
+  run(e, {&ecu}, now, 2000);
+  ecu.pids.erase(0x11);  // listed as supported, but no longer answered
+  run(e, {&ecu}, now, Engine::kStaleMs + 1000);
+  TEST_ASSERT_TRUE(e.running());  // the other PIDs keep it alive
+  TEST_ASSERT_GREATER_THAN(0, e.timeouts());
+  int64_t v;
+  TEST_ASSERT_FALSE(e.valueMilli(0x11, now, v));
+  TEST_ASSERT_TRUE(e.valueMilli(0x0C, now, v));
+  char json[512];
+  TEST_ASSERT_GREATER_THAN(0, e.toJson(now, 0, 500000, -1, json, sizeof(json)));
+  TEST_ASSERT_NULL(strstr(json, "throttle_pct"));
+}
+
+static void test_negative_response_and_pending() {
+  Engine e;
+  uint32_t now = 0;
+  e.start();
+  CanFrame tx;
+  TEST_ASSERT_TRUE(e.nextTx(now, tx));
+  // PIDs 0x0C and 0x0D only.
+  e.onRx(frame(0x7E8, false, {0x06, 0x41, 0x00, 0x00, 0x18, 0x00, 0x00}), now + 5);
+  now += Engine::kProbeWindowMs;
+  e.tick(now);
+  TEST_ASSERT_TRUE(e.running());
+  TEST_ASSERT_TRUE(e.nextTx(now, tx));
+  TEST_ASSERT_EQUAL_HEX32(0x7E0, tx.id);
+  TEST_ASSERT_EQUAL_HEX8(0x0C, tx.data[2]);
+  // "Response pending" does not end the wait; the real answer does.
+  e.onRx(frame(0x7E8, false, {0x03, 0x7F, 0x01, 0x78}), now + 10);
+  TEST_ASSERT_TRUE(e.waiting());
+  // An answer to another PID, and one from another ECU, are ignored.
+  e.onRx(frame(0x7E8, false, {0x03, 0x41, 0x0D, 0x50}), now + 11);
+  e.onRx(frame(0x7E9, false, {0x04, 0x41, 0x0C, 0x00, 0x00}), now + 12);
+  TEST_ASSERT_TRUE(e.waiting());
+  e.onRx(frame(0x7E8, false, {0x04, 0x41, 0x0C, 0x0F, 0xA0}), now + 20);
+  TEST_ASSERT_FALSE(e.waiting());
+  int64_t v;
+  TEST_ASSERT_TRUE(e.valueMilli(0x0C, now + 20, v));
+  TEST_ASSERT_EQUAL(1000000, v);
+  // A refusal moves on without a value.
+  TEST_ASSERT_TRUE(e.nextTx(now + 20, tx));
+  TEST_ASSERT_EQUAL_HEX8(0x0D, tx.data[2]);
+  e.onRx(frame(0x7E8, false, {0x03, 0x7F, 0x01, 0x12}), now + 25);
+  TEST_ASSERT_FALSE(e.waiting());
+  TEST_ASSERT_FALSE(e.valueMilli(0x0D, now + 25, v));
+  TEST_ASSERT_TRUE(e.takeCycle());
+  TEST_ASSERT_FALSE(e.takeCycle());
+}
+
+int main() {
+  UNITY_BEGIN();
+  RUN_TEST(test_parse_response);
+  RUN_TEST(test_request);
+  RUN_TEST(test_polls_and_decodes);
+  RUN_TEST(test_29bit_and_lowest_id);
+  RUN_TEST(test_nobody_answers);
+  RUN_TEST(test_ecu_goes_away);
+  RUN_TEST(test_one_pid_stops_answering);
+  RUN_TEST(test_negative_response_and_pending);
+  return UNITY_END();
+}
