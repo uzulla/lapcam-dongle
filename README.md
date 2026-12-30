@@ -96,17 +96,19 @@ RaceBox の値は lapcam に最初から入っている `racebox` の source (`:
 },
 "slots": {
   "textfile2": {
-    "template": "{{if .obd.ok}}ACC {{bar 16 .obd.pedal_pct}} {{lpad 5 .obd.pedal_pct}}%\nRPM {{lpad 5 .obd.rpm}}   FUEL {{lpad 5 .obd.fuel_lph}} L/h{{else}}ACC ---  (no car data){{end}}"
+    "template": "{{if .obd.ok}}ACC {{bar 22 .obd.pedal_pct}} {{lpad 5 .obd.pedal_pct}}%\nRPM {{bar 22 (mul .obd.rpm 0.0133334)}} {{lpad 5 .obd.rpm}}\nFUEL {{lpad 5 .obd.fuel_lph}} L/h{{else}}ACC ---  (no car data){{end}}"
   }
 }
 ```
 
 ```text
-ACC [#####---------]  37.1%
-RPM  5881   FUEL 19.19 L/h
+ACC [#######-------------]  37.1%
+RPM [##############------]  5340
+FUEL 17.28 L/h
 ```
 
-- テキスト枠 (`textfile2`) は lapcam の OSD タブで有効にして、30 桁 × 2 行にする。テンプレートも OSD タブで書き換えられる
+- テキスト枠 (`textfile2`) は lapcam の OSD タブで有効にして、33 桁 × 3 行にする。テンプレートも OSD タブで書き換えられる
+- バーは 20 段階 (`bar 22` = 括弧 2 文字 + 20 段)。回転数は 7500 rpm で右端 (`mul .obd.rpm 0.0133334` で 0〜100 にしている。右端を変えるなら 100 ÷ 回転数)
 - 使える値は 5006 番の JSON のメンバーそのまま (`.obd.rpm`、`.obd.pedal_pct`、`.obd.inj_ms`、`.obd.fuel_lph` など)。届いていない値は空になる
 - 車が無くても試せる: `python3 tools/fake-obd.py <lapcam のアドレス> 30` が作り物の値を送る
 
