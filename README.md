@@ -85,6 +85,31 @@ mise run can:survey            # 3 秒聞いて、流れている CAN ID と頻�
 `can:survey` で何も出なければその車はポーリングで取る。ポーリングで ECU が見つかると、対応している PID の一覧 (01〜60 のビット列) が
 ログに出る。
 
+## lapcam の OSD に出す
+
+lapcam の `osd-feed.json` (SD カード) に、車の値を受ける source と、それを使うテキスト枠を足す ([osd-feed の文書](https://github.com/uzulla/lapcam/blob/main/docs/osd-feed.md))。
+RaceBox の値は lapcam に最初から入っている `racebox` の source (`:5005`) がそのまま受ける。
+
+```json
+"sources": {
+  "obd": { "type": "udp", "listen": ":5006", "match": { "type": "obd" }, "stale_ms": 1000, "interval_ms": 100 }
+},
+"slots": {
+  "textfile2": {
+    "template": "{{if .obd.ok}}ACC {{bar 16 .obd.pedal_pct}} {{lpad 5 .obd.pedal_pct}}%\nRPM {{lpad 5 .obd.rpm}}   FUEL {{lpad 5 .obd.fuel_lph}} L/h{{else}}ACC ---  (no car data){{end}}"
+  }
+}
+```
+
+```text
+ACC [#####---------]  37.1%
+RPM  5881   FUEL 19.19 L/h
+```
+
+- テキスト枠 (`textfile2`) は lapcam の OSD タブで有効にして、30 桁 × 2 行にする。テンプレートも OSD タブで書き換えられる
+- 使える値は 5006 番の JSON のメンバーそのまま (`.obd.rpm`、`.obd.pedal_pct`、`.obd.inj_ms`、`.obd.fuel_lph` など)。届いていない値は空になる
+- 車が無くても試せる: `python3 tools/fake-obd.py <lapcam のアドレス> 30` が作り物の値を送る
+
 ## スマホのページ (Web Bluetooth)
 
 `web/index.html` 1 枚。作りは [m5camera-ble-wifi](https://github.com/uzulla/m5camera-ble-wifi) のページと同じ。
