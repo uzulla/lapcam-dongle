@@ -271,7 +271,7 @@ const CAR_LABELS = {
   maf_gps: ['吸入空気量', 'g/s'], timing_deg: ['点火時期', '°'], fuel_pct: ['燃料', '%'], baro_kpa: ['大気圧', 'kPa'],
   ecu_v: ['ECU 電圧', 'V'], ambient_c: ['外気温', '°C'], batt_v: ['電源電圧', 'V'],
   lambda: ['空燃比 λ', ''], fuel_lph_raw: ['燃料流量（平滑化前）', 'L/h'], fuel_l: ['燃料の積算', 'L'], trip_km: ['積算距離', 'km'],
-  km_per_l: ['平均燃費', 'km/L'], km_per_l_1m: ['平均燃費（直近 1 分）', 'km/L'], km_per_l_1h: ['平均燃費（直近 1 時間）', 'km/L'],
+  km_per_l: ['平均燃費', 'km/L'], fuel_l_1m: ['直近 1 分の消費', 'L/min'], fuel_l_1h: ['直近 1 時間の消費', 'L/h'],
 };
 const CAR_BIG = ['rpm', 'speed_kmh'];
 // バー: [右端の値, 単位, 小数の桁]。噴射パルス幅と燃料流量の右端は NC (2.0L) の全開あたりを目安にした値
@@ -488,7 +488,7 @@ if (demo) {
       ? { type: 'obd', seq: seq++, proto: 'can11/500', car: demoCar, rpm: Math.round(2000 + 4500 * w), speed_kmh: +speed.toFixed(1),
           pedal_pct: +(Math.max(0, Math.cos(t / 2)) * 100).toFixed(1), load_pct: 50.2, coolant_c: 90, intake_c: 25,
           inj_ms: +(2 + 6 * w).toFixed(2), maf_gps: +(5 + 60 * w).toFixed(2), lambda: 0.998, fuel_lph_raw: +((5 + 60 * w) / 14.7 * 3600 / 745).toFixed(2), fuel_lph: +((5 + 60 * w) / 14.7 * 3600 / 745).toFixed(2),
-          fuel_l: +((t - demoFuelT0) * 0.0032).toFixed(3), trip_km: +((t - demoFuelT0) * 0.0236).toFixed(2), km_per_l: 7.4, km_per_l_1m: +(5 + 5 * w).toFixed(1), km_per_l_1h: 7.4, batt_v: 14.1 }
+          fuel_l: +((t - demoFuelT0) * 0.0032).toFixed(3), trip_km: +((t - demoFuelT0) * 0.0236).toFixed(2), fuel_l_1m: +(0.12 + 0.1 * w).toFixed(3), fuel_l_1h: +Math.min(11.5, (t - demoFuelT0) * 0.0032).toFixed(3), km_per_l: 7.4, batt_v: 14.1 }
       : { type: 'obd', seq: seq++, proto: 'can11/500', ecu: '7E8', rpm: Math.round(2000 + 4500 * w), throttle_pct: +(10 + 80 * w).toFixed(1),
           speed_kmh: Math.round(speed), load_pct: 50.2, coolant_c: 90, intake_c: 25, ecu_v: 13.85, batt_v: 14.1 };
     onMessage('o', JSON.stringify(j));

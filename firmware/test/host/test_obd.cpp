@@ -477,7 +477,7 @@ static void test_profile_polls() {
   meter.update(now, true, 3000, true, 60000);
   meter.update(now + 40, true, 5000, true, 60000);
   TEST_ASSERT_GREATER_THAN(0, d.toJson(now, 1, -1, json, sizeof(json), &meter));
-  TEST_ASSERT_NOT_NULL(strstr(json, "\"lambda\":1.000,\"fuel_lph_raw\":6.57,\"fuel_lph\":4.00,\"fuel_l\":0.000,\"trip_km\":0.00}"));
+  TEST_ASSERT_NOT_NULL(strstr(json, "\"lambda\":1.000,\"fuel_lph_raw\":6.57,\"fuel_lph\":4.00,\"fuel_l\":0.000,\"fuel_l_1m\":0.000,\"fuel_l_1h\":0.000,\"trip_km\":0.00}"));
 
   // A value the ECU refuses is asked for rarely; the others go on, and fuel_lph does not need it.
   refusePulseWidth = true;
@@ -520,49 +520,47 @@ static void test_fuel_meter() {
   TEST_ASSERT_FALSE(m.economyMilli(v));
   size_t n = m.appendJson(json, sizeof(json), 0);
   json[n] = '\0';
-  TEST_ASSERT_EQUAL_STRING(",\"fuel_l\":0.000,\"trip_km\":0.00", json);
+  TEST_ASSERT_EQUAL_STRING(",\"fuel_l\":0.000,\"fuel_l_1m\":0.000,\"fuel_l_1h\":0.000,\"trip_km\":0.00", json);
 
-  // 100 s at 7.2 L/h and 72 km/h: 0.2 L, 2 km, 10 km/L.
+  // 100 s at 7.2 L/h and 72 km/h: 0.2 L, 2 km, 10 km/L. 7.2 L/h is 0.12 L a minute.
   uint32_t now = 1000000;
   auto drive = [&](uint32_t ms, int lph, int kmh) {
     for (const uint32_t end = now + ms; now < end; now += 40) m.update(now, true, lph, true, kmh);
   };
-  drive(100000, 7200, 72000);
+  drive(30000, 7200, 72000);
+  TEST_ASSERT_INT_WITHIN(300, 60000, m.fuelMicroL1m());  // half a minute so far
+  drive(70000, 7200, 72000);
   TEST_ASSERT_INT_WITHIN(1, 200, m.fuelMilliL());
   TEST_ASSERT_INT_WITHIN(2, 2000, m.distanceM());
   TEST_ASSERT_TRUE(m.economyMilli(v));
   TEST_ASSERT_EQUAL(10000, v);
-  TEST_ASSERT_TRUE(m.economyMilli1m(v));
-  TEST_ASSERT_EQUAL(10000, v);
-  TEST_ASSERT_TRUE(m.economyMilli1h(v));
-  TEST_ASSERT_EQUAL(10000, v);
+  TEST_ASSERT_INT_WITHIN(2100, 120000, m.fuelMicroL1m());
+  TEST_ASSERT_INT_WITHIN(300, 200000, m.fuelMicroL1h());
   TEST_ASSERT_TRUE(m.flowMilli(v));
   TEST_ASSERT_EQUAL(7200, v);
 
-  // Then 60 s at half the speed: the last minute is 5 km/L, the whole 2.6 km / 0.32 L.
-  drive(60000, 7200, 36000);
-  TEST_ASSERT_TRUE(m.economyMilli1m(v));
-  TEST_ASSERT_INT_WITHIN(60, 5000, v);
+  // Then 60 s at half the speed and 3.6 L/h: the minute is 0.06 L, the whole 2.6 km / 0.26 L.
+  drive(60000, 3600, 36000);
+  TEST_ASSERT_INT_WITHIN(1100, 60000, m.fuelMicroL1m());
+  TEST_ASSERT_INT_WITHIN(300, 260000, m.fuelMicroL1h());
   TEST_ASSERT_TRUE(m.economyMilli(v));
-  TEST_ASSERT_INT_WITHIN(5, 8125, v);
-  TEST_ASSERT_TRUE(m.economyMilli1h(v));
-  TEST_ASSERT_INT_WITHIN(5, 8125, v);
+  TEST_ASSERT_INT_WITHIN(5, 10000, v);
   n = m.appendJson(json, sizeof(json), 0);
   json[n] = '\0';
   TEST_ASSERT_EQUAL_STRING(
-      ",\"fuel_lph\":7.20,\"fuel_l\":0.320,\"trip_km\":2.60,\"km_per_l\":8.1,\"km_per_l_1m\":5.0,\"km_per_l_1h\":8.1", json);
+      ",\"fuel_lph\":3.60,\"fuel_l\":0.260,\"fuel_l_1m\":0.060,\"fuel_l_1h\":0.260,\"trip_km\":2.60,\"km_per_l\":10.0", json);
   TEST_ASSERT_EQUAL(0, m.appendJson(json, n, 0));
 
   // The displayed flow is the mean of the last 100 ms (three updates 40 ms apart).
-  m.update(now, true, 10200, true, 36000);
+  m.update(now, true, 6600, true, 36000);
   TEST_ASSERT_TRUE(m.flowMilli(v));
-  TEST_ASSERT_EQUAL(8200, v);
+  TEST_ASSERT_EQUAL(4600, v);
   now += 40;
-  m.update(now, true, 10200, true, 36000);
+  m.update(now, true, 6600, true, 36000);
   now += 40;
-  m.update(now, true, 10200, true, 36000);
+  m.update(now, true, 6600, true, 36000);
   TEST_ASSERT_TRUE(m.flowMilli(v));
-  TEST_ASSERT_EQUAL(10200, v);
+  TEST_ASSERT_EQUAL(6600, v);
   now += 40;
 
   // A gap (engine off, dongle not hearing the car) adds nothing; without a flow there is none to show.
@@ -574,40 +572,39 @@ static void test_fuel_meter() {
   m.update(now, false, 0, true, 72000);
   TEST_ASSERT_FALSE(m.flowMilli(v));
   TEST_ASSERT_EQUAL(dist, m.distanceM());
-  // Flow without speed: the fuel counts, the fuel economy does not move.
+  // Flow without speed: the fuel counts (the minute too), the fuel economy does not move.
   TEST_ASSERT_TRUE(m.economyMilli(v));
-  const int64_t economy = v;
+  const int64_t economy = v, minute = m.fuelMicroL1m();
   now += 40;
-  m.update(now, true, 36000, false, 0);
+  m.update(now, true, 360000, false, 0);
   now += 40;
-  m.update(now, true, 36000, false, 0);
-  TEST_ASSERT_GREATER_THAN(fuel, m.fuelMilliL() + 1);
+  m.update(now, true, 360000, false, 0);
+  TEST_ASSERT_GREATER_THAN(fuel + 1, m.fuelMilliL());
+  TEST_ASSERT_GREATER_THAN(minute + 1000, m.fuelMicroL1m());
   TEST_ASSERT_TRUE(m.economyMilli(v));
   TEST_ASSERT_EQUAL(economy, v);
 
   // The minute and the hour forget; the total does not.
-  drive(61000, 3600, 72000);  // 20 km/L
-  TEST_ASSERT_TRUE(m.economyMilli1m(v));
-  TEST_ASSERT_EQUAL(20000, v);
-  drive(3600000, 3600, 72000);
-  TEST_ASSERT_TRUE(m.economyMilli1h(v));
-  TEST_ASSERT_EQUAL(20000, v);
-  TEST_ASSERT_TRUE(m.economyMilli(v));
-  TEST_ASSERT_LESS_THAN(20000, v);
-  // Standing with the engine running: 0 km/L. Coasting with next to no fuel: capped.
-  drive(61000, 1000, 0);
-  TEST_ASSERT_TRUE(m.economyMilli1m(v));
-  TEST_ASSERT_EQUAL(0, v);
+  drive(61000, 6000, 72000);  // 0.1 L a minute
+  TEST_ASSERT_INT_WITHIN(1800, 100000, m.fuelMicroL1m());
+  drive(3600000, 6000, 72000);
+  TEST_ASSERT_INT_WITHIN(105000, 6000000, m.fuelMicroL1h());
+  TEST_ASSERT_GREATER_THAN(6100, m.fuelMilliL());
+  // Engine off for two minutes (no updates), then on again: the minute starts empty.
+  now += 120000;
+  m.update(now, true, 6000, true, 0);
+  TEST_ASSERT_EQUAL(0, m.fuelMicroL1m());
+  // Coasting with next to no fuel: the fuel economy is capped.
+  m.reset();
   drive(61000, 100, 150000);
-  TEST_ASSERT_TRUE(m.economyMilli1m(v));
+  TEST_ASSERT_TRUE(m.economyMilli(v));
   TEST_ASSERT_EQUAL(obd::FuelMeter::kMaxKmPerLMilli, v);
-  drive(61000, 0, 150000);
-  TEST_ASSERT_FALSE(m.economyMilli1m(v));
 
   m.reset();
   TEST_ASSERT_EQUAL(0, m.fuelMilliL());
   TEST_ASSERT_EQUAL(0, m.distanceM());
-  TEST_ASSERT_FALSE(m.economyMilli1h(v));
+  TEST_ASSERT_EQUAL(0, m.fuelMicroL1h());
+  TEST_ASSERT_FALSE(m.economyMilli(v));
 }
 
 // Every profile fits the decoder and the datagram, with every value at its widest.

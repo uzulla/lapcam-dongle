@@ -2,7 +2,7 @@
 
     python3 tools/fake-obd.py <lapcam's address> <seconds>
 """
-import socket, sys, time, json, math
+import socket, sys, time, math
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 host, secs = sys.argv[1], float(sys.argv[2])
 t0 = time.time(); seq = 0; fuel_l = trip_km = 0.0
@@ -14,11 +14,14 @@ while time.time() - t0 < secs:
     lph = maf / 14.7 * 3600 / 745
     fuel_l += lph * 0.04 / 3600
     trip_km += (40 + 90 * w) * 0.04 / 3600
-    j = {"type": "obd", "seq": seq, "proto": "can11/500", "car": "mazda-nc", "rpm": round(900 + 5600 * w),
-         "speed_kmh": round(40 + 90 * w, 1), "pedal_pct": round(pedal, 1), "load_pct": 50.2, "coolant_c": 90, "intake_c": 25,
-         "inj_ms": round(2 + 6 * w, 2), "maf_gps": round(maf, 2), "lambda": 0.998, "fuel_lph_raw": round(lph, 2), "fuel_lph": round(lph, 2),
-         "fuel_l": round(fuel_l, 3), "trip_km": round(trip_km, 2), "batt_v": 14.1}
+    # Written out by hand: the dongle sends a fixed number of decimals ("1.500", not "1.5").
+    text = (f'{{"type":"obd","seq":{seq},"proto":"can11/500","car":"mazda-nc","rpm":{round(900 + 5600 * w)},'
+            f'"speed_kmh":{40 + 90 * w:.1f},"pedal_pct":{pedal:.1f},"load_pct":50.2,"coolant_c":90,"intake_c":25,'
+            f'"inj_ms":{2 + 6 * w:.2f},"maf_gps":{maf:.2f},"lambda":0.998,"fuel_lph_raw":{lph:.2f},"fuel_lph":{lph:.2f},'
+            f'"fuel_l":{fuel_l:.3f},"fuel_l_1m":{min(fuel_l, lph / 60):.3f},"fuel_l_1h":{min(fuel_l, lph):.3f},'
+            f'"trip_km":{trip_km:.2f}')
     if fuel_l > 0.001:
-        j["km_per_l"] = j["km_per_l_1m"] = j["km_per_l_1h"] = round(trip_km / fuel_l, 1)
-    s.sendto(json.dumps(j, separators=(",", ":")).encode(), (host, 5006)); seq += 1
+        text += f',"km_per_l":{trip_km / fuel_l:.1f}'
+    text += ',"batt_v":14.1}'
+    s.sendto(text.encode(), (host, 5006)); seq += 1
     time.sleep(0.04)

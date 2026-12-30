@@ -1,5 +1,5 @@
-// Fuel used and distance driven, added up from the fuel flow (L/h) and the speed (km/h), and the
-// fuel economy that follows: since the last reset, over the last minute and over the last hour.
+// Fuel used and distance driven, added up from the fuel flow (L/h) and the speed (km/h): since
+// the last reset (with the fuel economy that follows), in the last minute and in the last hour.
 // Also smooths the flow for display. No I/O here; unit-tested on the host.
 #pragma once
 
@@ -24,21 +24,19 @@ class FuelMeter {
   bool flowMilli(int64_t& lphMilli) const;  // smoothed; false when there is no flow value now
   int64_t fuelMilliL() const;               // since the reset
   int64_t distanceM() const;                // since the reset, while the flow was known too
-  // km per litre, in thousandths. False while too little fuel was used to tell.
+  // km per litre since the reset, in thousandths. False while too little fuel was used to tell.
   bool economyMilli(int64_t& out) const;
-  bool economyMilli1m(int64_t& out) const;
-  bool economyMilli1h(int64_t& out) const;
+  // Fuel used in the last 60 s (so litres per minute) and in the last 60 min (litres per hour),
+  // in millionths of a litre. Less than the going rate until that much time has passed.
+  int64_t fuelMicroL1m() const;
+  int64_t fuelMicroL1h() const;
 
-  // ,"fuel_lph":..,"fuel_l":..,"trip_km":..,"km_per_l":..,"km_per_l_1m":..,"km_per_l_1h":..
+  // ,"fuel_lph":..,"fuel_l":..,"fuel_l_1m":..,"fuel_l_1h":..,"trip_km":..,"km_per_l":..
   // appended at buf[n]. Returns the new length, or 0 if it does not fit.
   size_t appendJson(char* buf, size_t size, size_t n) const;
 
  private:
   // Sums of (L/h in thousandths) * ms and (km/h in thousandths) * ms: 3.6e9 is one litre / one km.
-  struct Sum {
-    uint32_t fuel, dist;
-  };
-  static bool ratio(uint64_t fuel, uint64_t dist, int64_t& out);
   void roll(uint32_t nowMs);
 
   static constexpr size_t kSamples = 8;
@@ -52,8 +50,8 @@ class FuelMeter {
   uint32_t lastMs_ = 0;
   uint64_t fuelAll_ = 0;             // all the fuel
   uint64_t fuel_ = 0, dist_ = 0;     // while both flow and speed were known
-  Sum sec_[60] = {};                 // the last minute, one bucket per second
-  Sum min_[60] = {};                 // the last hour, one per minute (sums / 64)
+  uint32_t sec_[60] = {};            // fuel of the last minute, one bucket per second
+  uint32_t min_[60] = {};            // fuel of the last hour, one per minute (sums / 64)
   uint32_t secNo_ = 0, minNo_ = 0;
 };
 

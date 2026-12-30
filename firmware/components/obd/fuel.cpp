@@ -19,9 +19,9 @@ void FuelMeter::roll(uint32_t nowMs) {
     minNo_ = minNo;
     return;
   }
-  for (uint32_t k = 0; secNo_ != secNo && k < 60; k++) sec_[++secNo_ % 60] = {};
+  for (uint32_t k = 0; secNo_ != secNo && k < 60; k++) sec_[++secNo_ % 60] = 0;
   secNo_ = secNo;
-  for (uint32_t k = 0; minNo_ != minNo && k < 60; k++) min_[++minNo_ % 60] = {};
+  for (uint32_t k = 0; minNo_ != minNo && k < 60; k++) min_[++minNo_ % 60] = 0;
   minNo_ = minNo;
 }
 
@@ -53,14 +53,11 @@ void FuelMeter::update(uint32_t nowMs, bool haveFlow, int64_t lphMilli, bool hav
   if (!haveFlow || !dt) return;
   const uint64_t f = static_cast<uint64_t>(lphMilli) * dt;
   fuelAll_ += f;
+  sec_[secNo_ % 60] += f;
+  min_[minNo_ % 60] += f >> 6;
   if (!haveSpeed) return;
-  const uint64_t d = static_cast<uint64_t>(kmhMilli) * dt;
   fuel_ += f;
-  dist_ += d;
-  sec_[secNo_ % 60].fuel += f;
-  sec_[secNo_ % 60].dist += d;
-  min_[minNo_ % 60].fuel += f >> 6;
-  min_[minNo_ % 60].dist += d >> 6;
+  dist_ += static_cast<uint64_t>(kmhMilli) * dt;
 }
 
 bool FuelMeter::flowMilli(int64_t& lphMilli) const {
@@ -74,31 +71,23 @@ bool FuelMeter::flowMilli(int64_t& lphMilli) const {
 int64_t FuelMeter::fuelMilliL() const { return (fuelAll_ + kUnit / 2000) / (kUnit / 1000); }
 int64_t FuelMeter::distanceM() const { return (dist_ + kUnit / 2000) / (kUnit / 1000); }
 
-bool FuelMeter::ratio(uint64_t fuel, uint64_t dist, int64_t& out) {
-  if (fuel < kUnit / 1000) return false;  // under 1 mL
-  const uint64_t r = dist * 1000 / fuel;
+bool FuelMeter::economyMilli(int64_t& out) const {
+  if (fuel_ < kUnit / 1000) return false;  // under 1 mL
+  const uint64_t r = dist_ * 1000 / fuel_;
   out = r > static_cast<uint64_t>(kMaxKmPerLMilli) ? kMaxKmPerLMilli : static_cast<int64_t>(r);
   return true;
 }
 
-bool FuelMeter::economyMilli(int64_t& out) const { return ratio(fuel_, dist_, out); }
-
-bool FuelMeter::economyMilli1m(int64_t& out) const {
-  uint64_t f = 0, d = 0;
-  for (const Sum& s : sec_) {
-    f += s.fuel;
-    d += s.dist;
-  }
-  return ratio(f, d, out);
+int64_t FuelMeter::fuelMicroL1m() const {
+  uint64_t f = 0;
+  for (const uint32_t s : sec_) f += s;
+  return f / (kUnit / 1000000);
 }
 
-bool FuelMeter::economyMilli1h(int64_t& out) const {
-  uint64_t f = 0, d = 0;
-  for (const Sum& s : min_) {
-    f += static_cast<uint64_t>(s.fuel) << 6;
-    d += static_cast<uint64_t>(s.dist) << 6;
-  }
-  return ratio(f, d, out);
+int64_t FuelMeter::fuelMicroL1h() const {
+  uint64_t f = 0;
+  for (const uint32_t s : min_) f += static_cast<uint64_t>(s) << 6;
+  return f / (kUnit / 1000000);
 }
 
 size_t FuelMeter::appendJson(char* buf, size_t size, size_t n) const {
@@ -113,10 +102,10 @@ size_t FuelMeter::appendJson(char* buf, size_t size, size_t n) const {
   int64_t v;
   if (flowMilli(v)) add("fuel_lph", v, 2);
   add("fuel_l", fuelMilliL(), 3);
+  add("fuel_l_1m", (fuelMicroL1m() + 500) / 1000, 3);
+  add("fuel_l_1h", (fuelMicroL1h() + 500) / 1000, 3);
   add("trip_km", distanceM(), 2);
   if (economyMilli(v)) add("km_per_l", v, 1);
-  if (economyMilli1m(v)) add("km_per_l_1m", v, 1);
-  if (economyMilli1h(v)) add("km_per_l_1h", v, 1);
   return ok ? n : 0;
 }
 

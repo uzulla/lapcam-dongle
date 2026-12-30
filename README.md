@@ -53,7 +53,7 @@ OBD ポートに車内の CAN がそのまま出ている車 (NC など) はプ�
 ```json
 {"type":"obd","seq":3,"proto":"can11/500","car":"mazda-nc","rpm":3250,"speed_kmh":123.4,"pedal_pct":45.5,
  "load_pct":50.2,"coolant_c":90,"intake_c":25,"inj_ms":4.00,"maf_gps":20.00,"lambda":1.000,"fuel_lph_raw":6.57,"fuel_lph":6.52,
- "fuel_l":0.320,"trip_km":2.60,"km_per_l":8.1,"km_per_l_1m":5.0,"km_per_l_1h":8.1,"batt_v":14.1}
+ "fuel_l":0.260,"fuel_l_1m":0.060,"fuel_l_1h":0.260,"trip_km":2.60,"km_per_l":10.0,"batt_v":14.1}
 ```
 
 - 0.5 秒以上流れてこない値は外す (問い合わせる値は 1.5 秒)。何も流れてこなくなる (イグニッション OFF) とデータグラムが止まる
@@ -72,11 +72,13 @@ OBD ポートに車内の CAN がそのまま出ている車 (NC など) はプ�
   | `fuel_l` | (積算) | — | 使った燃料 (L)。`fuel_lph_raw` を 40 ms ごとに足し込んだもの。電源を入れてから、または `fuel-reset` (スマホのページのボタン) から |
   | `trip_km` | (積算) | — | 走った距離 (km)。`speed_kmh` を同じように足し込んだもの |
   | `km_per_l` | (計算) | — | 平均燃費 (km/L) = `trip_km` ÷ その間の燃料。リセットしてからの通算 |
-  | `km_per_l_1m` / `km_per_l_1h` | (計算) | — | 直近 1 分 / 直近 1 時間の平均燃費 (km/L) |
+  | `fuel_l_1m` | (積算) | — | 直近 1 分 (60 秒) に使った燃料 (L)。つまり 1 分平均の消費量 (L/min) |
+  | `fuel_l_1h` | (積算) | — | 直近 1 時間 (60 分) に使った燃料 (L)。つまり 1 時間平均の消費量 (L/h) |
 
   - **lapcam など受け側で計算し直せるように、元の値はそのまま送っている**: `maf_gps`、`lambda`、`inj_ms`、`speed_kmh` と、平滑化していない `fuel_lph_raw`
   - 積算は dongle のメモリにあるだけで、電源を切ると 0 に戻る。車の値が 0.25 秒以上途切れた間は足さない (エンジン停止中など)
-  - 平均燃費は、その期間に使った燃料が 1 mL に満たない間は出さない。上限は 999.9 (燃料カットで惰行している時など)。止まったままなら 0
+  - `fuel_l_1m` / `fuel_l_1h` は、走り始めてその時間が経つまでは、それまでに使った分だけの値 (ペースより小さい)
+  - 平均燃費は、使った燃料が 1 mL に満たない間は出さない。上限は 999.9 (燃料カットで惰行している時など)。止まったままなら 0
 
   - 定義はコミュニティの PID 一覧 ([NC_MX5_OBD_PIDS_REV_160602A](https://docs.google.com/spreadsheets/d/1zh_cRuvN_xctq6TnAiIRWuEuGqjH27R7DWy7d7ai0YE/pubhtml?gid=921117598&single=true)) から。**実車で未確認**
   - 問い合わせは 1 つずつで、合わせて毎秒 25 回ほど。車のフレームを受信できている間だけ送る (受信できるまでは送信できない状態で CAN を開き、
@@ -106,7 +108,7 @@ RaceBox の値は lapcam に最初から入っている `racebox` の source (`:
 },
 "slots": {
   "textfile2": {
-    "template": "{{if .obd.ok}}ACC {{bar 22 .obd.pedal_pct}} {{lpad 5 .obd.pedal_pct}}%\nRPM {{bar 22 (mul .obd.rpm 0.0133334)}} {{lpad 5 .obd.rpm}}\nFUEL {{lpad 5 .obd.fuel_lph}} L/h  WATER {{lpad 3 .obd.coolant_c}} C{{else}}ACC ---  (no car data){{end}}"
+    "template": "{{if .obd.ok}}ACC {{bar 22 .obd.pedal_pct}} {{lpad 5 .obd.pedal_pct}}%\nRPM {{bar 22 (mul .obd.rpm 0.0133334)}} {{lpad 5 .obd.rpm}}\nFUEL {{lpad 5 .obd.fuel_lph}} L/h  WATER {{lpad 3 .obd.coolant_c}} C\nUSED {{trunc 5 (lpad 6 .obd.fuel_l)}}L  {{lpad 5 .obd.fuel_l_1m}}L/min  AVG {{lpad 5 .obd.km_per_l}}km/L{{else}}ACC ---  (no car data){{end}}"
   }
 }
 ```
@@ -115,10 +117,12 @@ RaceBox の値は lapcam に最初から入っている `racebox` の source (`:
 ACC [#######-------------]  37.1%
 RPM [##############------]  5340
 FUEL 17.28 L/h  WATER  90 C
+USED  0.06L  0.068L/min  AVG   7.1km/L
 ```
 
-- テキスト枠 (`textfile2`) は lapcam の OSD タブで有効にして、33 桁 × 3 行にする。テンプレートも OSD タブで書き換えられる
+- テキスト枠 (`textfile2`) は lapcam の OSD タブで有効にして、38 桁 × 4 行にする。テンプレートも OSD タブで書き換えられる
 - バーは 20 段階 (`bar 22` = 括弧 2 文字 + 20 段)。回転数は 7500 rpm で右端 (`mul .obd.rpm 0.0133334` で 0〜100 にしている。右端を変えるなら 100 ÷ 回転数)
+- `USED` は使った燃料 (L) を小数 2 桁で切り捨てて出す (`trunc 5 (lpad 6 .obd.fuel_l)`: 3 桁で届く値を右寄せして、最後の 1 桁を落とす)。その右は直近 1 分の消費 (L/min) と通算の平均燃費
 - 使える値は 5006 番の JSON のメンバーそのまま (`.obd.rpm`、`.obd.pedal_pct`、`.obd.inj_ms`、`.obd.fuel_lph` など)。届いていない値は空になる
 - 車が無くても試せる: `python3 tools/fake-obd.py <lapcam のアドレス> 30` が作り物の値を送る
 
