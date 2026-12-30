@@ -93,7 +93,7 @@ mise run can:survey            # 3 秒聞いて、流れている CAN ID と頻�
 - **車**: 回転数・車速と、アクセル・スロットル・噴射パルス幅・燃料流量のバー、届いているその他の値すべて (1 秒に 5 回)。バーの右端は噴射パルス幅が 20 ms、燃料流量が 50 L/h
 - **RaceBox**: 測位、速度、位置、G、ジャイロ (1 秒に 2 回)
 - **車種**: プロファイルの選択、流れている CAN の調査 (`can-survey` の結果を表で)
-- **Wi-Fi**: 接続先の登録と削除 (8 件まで)、どれに繋がっているか
+- **Wi-Fi**: 接続先の登録・削除・優先順位の並べ替え (8 件まで)、どれに繋がっているか
 
 | 端末 | ブラウザ | |
 |---|---|---|
@@ -112,7 +112,7 @@ Web Bluetooth は HTTPS のページでしか動かないので、GitHub Pages (
 | 特性 | UUID | |
 |---|---|---|
 | status | `9b3c0002-…` | read: `{"racebox":"connected","racebox_device":"…","obd":"running","wifi_ssid":"…","wifi_connected":true,"ip":"…"}` |
-| wifi | `9b3c0003-…` | write: `<ssid>\t<password>`。接続先に足して (同じ SSID があればパスフレーズを替えて) 繋ぎ直す。一覧と削除は command の `wifi-list` / `wifi-del<TAB>ssid` |
+| wifi | `9b3c0003-…` | write: `<ssid>\t<password>`。接続先に足して (同じ SSID があればパスフレーズを替えて) 繋ぎ直す。一覧・並べ替え・削除は command の `wifi-list` / `wifi-up<TAB>ssid` / `wifi-del<TAB>ssid` |
 | live | `9b3c0004-…` | notify: UDP に流しているものを間引いたものと、コマンドの返事。1 つの通知は `[種類][番号 \| 最後なら 0x80][中身]` で、種類は `o` (obd)・`r` (racebox)・`s` (status) が JSON、`l` がコンソールの 1 行。MTU に入らないものは番号順の複数の通知に分かれる |
 | command | `9b3c0005-…` | write: コンソールのコマンド 1 行 (`car-list`、`car-set <名前>`、`car-clear`、`can-survey`、`wifi-list`、`wifi-del<TAB>ssid` など)。返事は live の `l` |
 
@@ -188,8 +188,12 @@ idf.py -p /dev/serial/by-id/usb-Espressif_USB_JTAG_serial_debug_unit_*-if00 flas
 - **最初の書き込みの前に純正ファームウェアを丸ごと退避する** (`esptool --port <port> read-flash 0 0x400000 wican.bin`。戻す時は `write-flash 0x0 wican.bin`)。純正とはパーティションの並びが違うので、初回は `idf.py erase-flash` してから書く
 - 書き込み後にダウンロードモードのまま戻らない時は `esptool --port <port> --before no-reset --after watchdog-reset read-mac`
 - Wi-Fi は AP + STA。AP にはルーターの無い場所でスマホや PC を直接繋げる (192.168.4.1)
-- **STA の接続先は 8 件まで覚える** (自宅とサーキットなど)。スキャンして、見つかった中でいちばん電波の強いものに繋ぐ。どれも見つからなければ
-  10 秒ごとに探し直す。SSID を隠しているネットワークは見つけられない。パスフレーズが違うネットワークがいちばん強いと、そこを試し続ける (その接続先を消す)
+- **STA の接続先は 8 件まで覚える** (自宅とサーキットなど)。**並び順が優先順位**で、電波の強さでは選ばない
+  - 繋がっていない時: スキャンして、見つかった中で一覧のいちばん上のものに繋ぐ。入れなかったもの (パスフレーズ違いなど) は飛ばして次へ進み、
+    見つかったものを一巡したら最初からやり直す。どれも見つからなければ 10 秒ごとに探し直す
+  - **繋がったら切れるまでそのまま**: 優先の高いものが後から見つかっても、一覧を並べ替えても、乗り換えない
+  - 新しく登録したものは一覧の最後に入る。順番はスマホのページの「↑」か `wifi-up<TAB>ssid` で変える
+  - SSID を隠しているネットワークは見つけられない
 
 ## WiCAN OBD のピン
 

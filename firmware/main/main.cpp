@@ -89,9 +89,13 @@ static void updateWifiLed() { app::setLed(app::Led::Connected, broadcastAddr != 
 
 // ---------------------------------------------------------------------------
 // Wi-Fi. Up to kMaxNets networks are remembered (NVS namespace "wifi", keys "n0".."n7", each
-// "<ssid>\t<password>"); the dongle scans and joins the known one with the strongest signal, so
-// the same dongle works at home and at the track without setting it again. A network that hides
-// its SSID is not found.
+// "<ssid>\t<password>"), so the same dongle works at home and at the track without setting it
+// again. Their order is their priority, and nothing else decides (not the signal strength):
+//  - When not connected, it scans and joins the first saved network that is in range; one that
+//    does not let it in is skipped until every network in range has had its turn.
+//  - Once connected it stays: nothing is scanned or switched while the link holds, even if a
+//    network higher in the list comes into range or the list changes.
+// A network that hides its SSID is not found.
 
 static constexpr int kMaxNets = 8;
 struct WifiNet {
@@ -103,6 +107,9 @@ static int netCount = 0;
 // Guards nets / netCount: the console, the BLE host task and the Wi-Fi event task all use them.
 static SemaphoreHandle_t netsLock;
 static esp_timer_handle_t wifiRetryTimer;
+// The saved networks (bit = index in nets) tried without success since the last connection.
+// Guarded by netsLock as well.
+static uint8_t triedNets = 0;
 
 static void netKey(int i, char* key) { snprintf(key, 4, "n%d", i); }
 
@@ -166,6 +173,7 @@ static const char* saveWifiCredentials(const char* ssid, const char* pass) {
     strlcpy(nets[i].ssid, ssid, sizeof(nets[i].ssid));
     strlcpy(nets[i].pass, pass, sizeof(nets[i].pass));
     if (i == netCount) netCount++;
+    triedNets = 0;
     if (!storeNets()) err = "nvs write failed";
   }
   xSemaphoreGive(netsLock);
@@ -176,6 +184,7 @@ static const char* saveWifiCredentials(const char* ssid, const char* pass) {
 static const char* deleteWifiNetwork(const char* ssid) {
   xSemaphoreTake(netsLock, portMAX_DELAY);
   const char* err = nullptr;
+  triedNets = 0;
   if (!ssid) {
     netCount = 0;
   } else {
@@ -193,7 +202,26 @@ static const char* deleteWifiNetwork(const char* ssid) {
   return err;
 }
 
-// One "WIFI\t<ssid>\t<open|secured>" line per saved network (never the password).
+// Moves a network one place up in the priority order. Returns an error message, or nullptr.
+static const char* raiseWifiNetwork(const char* ssid) {
+  xSemaphoreTake(netsLock, portMAX_DELAY);
+  const char* err = nullptr;
+  int i = 0;
+  while (i < netCount && strcmp(nets[i].ssid, ssid) != 0) i++;
+  if (i == netCount) {
+    err = "no such network";
+  } else if (i > 0) {
+    const WifiNet t = nets[i - 1];
+    nets[i - 1] = nets[i];
+    nets[i] = t;
+    triedNets = 0;
+    if (!storeNets()) err = "nvs write failed";
+  }
+  xSemaphoreGive(netsLock);
+  return err;
+}
+
+// One "WIFI\t<ssid>\t<open|secured>" line per saved network, in priority order (never the password).
 static void listWifiNetworks() {
   xSemaphoreTake(netsLock, portMAX_DELAY);
   WifiNet copy[kMaxNets];
@@ -219,36 +247,56 @@ static void onWifiScanDone() {
   uint16_t count = sizeof(found) / sizeof(found[0]);
   if (esp_wifi_scan_get_ap_records(&count, found) != ESP_OK) count = 0;
   wifi_config_t cfg = {};
-  int best = -1;
+  int pick = -1;
+  bool inRange = false;
   xSemaphoreTake(netsLock, portMAX_DELAY);
-  for (int i = 0; i < count; i++) {
-    if (best >= 0 && found[i].rssi <= found[best].rssi) continue;
-    for (int k = 0; k < netCount; k++) {
-      if (strcmp(reinterpret_cast<const char*>(found[i].ssid), nets[k].ssid) != 0) continue;
-      best = i;
-      strlcpy(reinterpret_cast<char*>(cfg.sta.ssid), nets[k].ssid, sizeof(cfg.sta.ssid));
-      strlcpy(reinterpret_cast<char*>(cfg.sta.password), nets[k].pass, sizeof(cfg.sta.password));
+  // The first one in the list that is here and has not had its turn.
+  for (int k = 0; k < netCount && pick < 0; k++) {
+    bool here = false;
+    for (int i = 0; i < count && !here; i++) {
+      here = strcmp(reinterpret_cast<const char*>(found[i].ssid), nets[k].ssid) == 0;
     }
+    if (!here) continue;
+    inRange = true;
+    if (!(triedNets & (1 << k))) pick = k;
+  }
+  if (pick >= 0) {
+    triedNets |= 1 << pick;  // cleared again when it gives us an address
+    strlcpy(reinterpret_cast<char*>(cfg.sta.ssid), nets[pick].ssid, sizeof(cfg.sta.ssid));
+    strlcpy(reinterpret_cast<char*>(cfg.sta.password), nets[pick].pass, sizeof(cfg.sta.password));
+  } else {
+    triedNets = 0;  // every one in range has had its turn: start over after a pause
   }
   xSemaphoreGive(netsLock);
-  if (best < 0) {
+  if (pick < 0) {
     wifiSsid[0] = '\0';
-    scheduleWifiScan(10000);  // none of them is here: look again in a while
+    scheduleWifiScan(inRange ? 5000 : 10000);
     return;
   }
   snprintf(wifiSsid, sizeof(wifiSsid), "%s", cfg.sta.ssid);
-  ESP_LOGI(TAG, "Wi-Fi connecting to \"%s\" (%d dBm)", cfg.sta.ssid, found[best].rssi);
+  ESP_LOGI(TAG, "Wi-Fi connecting to \"%s\" (priority %d)", cfg.sta.ssid, pick + 1);
   if (esp_wifi_set_config(WIFI_IF_STA, &cfg) != ESP_OK || esp_wifi_connect() != ESP_OK) scheduleWifiScan(3000);
 }
 
-// After the saved networks changed (and at start-up): drop the link and look again.
-static void applyWifiConfig() {
+// We have an address: stay here. After the next drop the list is walked from the top again.
+static void onWifiConnected() {
+  xSemaphoreTake(netsLock, portMAX_DELAY);
+  triedNets = 0;
+  xSemaphoreGive(netsLock);
+}
+
+// After the saved networks changed (`changed` = the SSID that was added, changed or deleted;
+// nullptr = all of them, and at start-up). The link is kept unless the change is about the
+// network we are on (or joining).
+static void applyWifiConfig(const char* changed) {
   xSemaphoreTake(netsLock, portMAX_DELAY);
   wifiConfigured = netCount > 0;
   xSemaphoreGive(netsLock);
+  const bool busy = wifiSsid[0] != '\0';  // connected, or in the middle of joining
+  if (busy && changed && strcmp(changed, wifiSsid) != 0) return;
   wifiSsid[0] = '\0';
   esp_timer_stop(wifiRetryTimer);
-  if (broadcastAddr != 0) {
+  if (busy) {
     esp_wifi_disconnect();  // the disconnect event starts the scan
   } else if (wifiConfigured) {
     scheduleWifiScan(200);
@@ -278,6 +326,7 @@ static void onWifiEvent(void*, esp_event_base_t base, int32_t id, void* data) {
     const uint32_t bcast = ev->ip_info.ip.addr | ~ev->ip_info.netmask.addr;
     broadcastAddr = bcast;
     updateWifiLed();
+    onWifiConnected();
     ESP_LOGI(TAG, "Wi-Fi connected: " IPSTR ", broadcast " IPSTR " (RaceBox :%d, OBD :%d)",
              IP2STR(&ev->ip_info.ip), IP2STR(reinterpret_cast<const esp_ip4_addr_t*>(&bcast)),
              CONFIG_DONGLE_RACEBOX_UDP_PORT, CONFIG_DONGLE_OBD_UDP_PORT);
@@ -315,7 +364,7 @@ static void initWifi() {
   const esp_timer_create_args_t retry = {.callback = startWifiScan, .name = "wifi_scan"};
   ESP_ERROR_CHECK(esp_timer_create(&retry, &wifiRetryTimer));
   loadNets();
-  applyWifiConfig();
+  applyWifiConfig(nullptr);
 
   udpSock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
   const int yes = 1;
@@ -696,7 +745,7 @@ static int onConfigAccess(uint16_t, uint16_t, ble_gatt_access_ctxt* ctxt, void*)
       return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
     }
     ESP_LOGI(TAG, "Wi-Fi credentials updated over BLE");
-    applyWifiConfig();
+    applyWifiConfig(buf);
     return 0;
   }
   return BLE_ATT_ERR_UNLIKELY;
@@ -892,9 +941,10 @@ static void dataTask(void*) {
 // ---------------------------------------------------------------------------
 // Serial console commands (one per line):
 //   wifi-set<TAB><ssid><TAB><password>   remember a network (or change its password) and reconnect
+//   wifi-up<TAB><ssid>                   move one network a place up in the priority order
 //   wifi-del<TAB><ssid>                  forget one network
 //   wifi-clear                           forget all networks
-//   wifi-list                            saved networks, one "WIFI<TAB>ssid<TAB>open|secured" line each
+//   wifi-list                            saved networks in priority order, one "WIFI<TAB>ssid<TAB>open|secured" line each
 //   ble-disconnect                       drop the BLE link (it reconnects by itself)
 //   car-list                             car profiles in this firmware
 //   car-set <name>                       use a car profile: only listen to the car's own frames
@@ -915,21 +965,28 @@ static void handleCommand(char* line) {
       return;
     }
     app::reply("OK wifi saved");
-    applyWifiConfig();
+    applyWifiConfig(ssid);
+  } else if (strncmp(line, "wifi-up\t", 8) == 0) {
+    // The link is kept: the new order counts from the next time it has to connect.
+    if (const char* err = raiseWifiNetwork(line + 8)) {
+      app::reply("ERR %s", err);
+      return;
+    }
+    app::reply("OK wifi raised");
   } else if (strncmp(line, "wifi-del\t", 9) == 0) {
     if (const char* err = deleteWifiNetwork(line + 9)) {
       app::reply("ERR %s", err);
       return;
     }
     app::reply("OK wifi deleted");
-    applyWifiConfig();
+    applyWifiConfig(line + 9);
   } else if (strcmp(line, "wifi-list") == 0) {
     listWifiNetworks();
     app::reply("OK wifi-list");
   } else if (strcmp(line, "wifi-clear") == 0) {
     deleteWifiNetwork(nullptr);
     app::reply("OK wifi cleared");
-    applyWifiConfig();
+    applyWifiConfig(nullptr);
   } else if (strcmp(line, "ble-disconnect") == 0) {
     if (bleState == BleState::Connected) {
       disconnect();
