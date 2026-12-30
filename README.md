@@ -52,7 +52,8 @@ OBD ポートに車内の CAN がそのまま出ている車 (NC など) はプ�
 
 ```json
 {"type":"obd","seq":3,"proto":"can11/500","car":"mazda-nc","rpm":3250,"speed_kmh":123.4,"pedal_pct":45.5,
- "load_pct":50.2,"coolant_c":90,"intake_c":25,"inj_ms":4.00,"maf_gps":20.00,"lambda":1.000,"fuel_lph":6.57,"batt_v":14.1}
+ "load_pct":50.2,"coolant_c":90,"intake_c":25,"inj_ms":4.00,"maf_gps":20.00,"lambda":1.000,"fuel_lph_raw":6.57,"fuel_lph":6.52,
+ "fuel_l":0.320,"trip_km":2.60,"km_per_l":8.1,"km_per_l_1m":5.0,"km_per_l_1h":8.1,"batt_v":14.1}
 ```
 
 - 0.5 秒以上流れてこない値は外す (問い合わせる値は 1.5 秒)。何も流れてこなくなる (イグニッション OFF) とデータグラムが止まる
@@ -66,7 +67,16 @@ OBD ポートに車内の CAN がそのまま出ている車 (NC など) はプ�
   | `inj_ms` | サービス 22 の `1410` | 100 ms | インジェクタの噴射パルス幅 (ms。1 カウント 0.008 ms) |
   | `maf_gps` | サービス 01 の `10` | 100 ms | 吸入空気量 (g/s) |
   | `lambda` | サービス 01 の `34` | 200 ms | 実測の空燃比 λ (A/F センサー) |
-  | `fuel_lph` | (計算) | — | 燃料流量 (L/h) = `maf_gps` ÷ (14.7 × `lambda`) × 3600 ÷ 745。空気の量から求めた推定値で、ガソリンの密度を 0.745 kg/L としている |
+  | `fuel_lph_raw` | (計算) | — | 燃料流量 (L/h) = `maf_gps` ÷ (14.7 × `lambda`) × 3600 ÷ 745。その瞬間の値。空気の量から求めた推定値で、ガソリンの密度を 0.745 kg/L としている |
+  | `fuel_lph` | (計算) | — | 表示用: `fuel_lph_raw` の直近 0.1 秒の平均 (40 ms ごとの 3 回分) |
+  | `fuel_l` | (積算) | — | 使った燃料 (L)。`fuel_lph_raw` を 40 ms ごとに足し込んだもの。電源を入れてから、または `fuel-reset` (スマホのページのボタン) から |
+  | `trip_km` | (積算) | — | 走った距離 (km)。`speed_kmh` を同じように足し込んだもの |
+  | `km_per_l` | (計算) | — | 平均燃費 (km/L) = `trip_km` ÷ その間の燃料。リセットしてからの通算 |
+  | `km_per_l_1m` / `km_per_l_1h` | (計算) | — | 直近 1 分 / 直近 1 時間の平均燃費 (km/L) |
+
+  - **lapcam など受け側で計算し直せるように、元の値はそのまま送っている**: `maf_gps`、`lambda`、`inj_ms`、`speed_kmh` と、平滑化していない `fuel_lph_raw`
+  - 積算は dongle のメモリにあるだけで、電源を切ると 0 に戻る。車の値が 0.25 秒以上途切れた間は足さない (エンジン停止中など)
+  - 平均燃費は、その期間に使った燃料が 1 mL に満たない間は出さない。上限は 999.9 (燃料カットで惰行している時など)。止まったままなら 0
 
   - 定義はコミュニティの PID 一覧 ([NC_MX5_OBD_PIDS_REV_160602A](https://docs.google.com/spreadsheets/d/1zh_cRuvN_xctq6TnAiIRWuEuGqjH27R7DWy7d7ai0YE/pubhtml?gid=921117598&single=true)) から。**実車で未確認**
   - 問い合わせは 1 つずつで、合わせて毎秒 25 回ほど。車のフレームを受信できている間だけ送る (受信できるまでは送信できない状態で CAN を開き、

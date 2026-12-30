@@ -9,6 +9,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "fuel.h"
 #include "obd.h"
 
 namespace obd {
@@ -78,9 +79,15 @@ class Decoder {
   bool nextRequest(uint32_t nowMs, CanFrame& out);
   void onTxFailed(uint32_t nowMs);
   bool valueMilli(const char* key, uint32_t nowMs, int64_t& out) const;
+  // Fuel flow in thousandths of L/h, worked out from maf_gps and lambda as they are right now
+  // (not smoothed). False when the profile has no such values or they are not fresh.
+  bool fuelFlowMilli(uint32_t nowMs, int64_t& out) const;
   // {"type":"obd","seq":..,"proto":"can11/500","car":"mazda-nc","rpm":3250,...}
+  // With a fuel flow: "fuel_lph" as it is right now, or, given a meter, "fuel_lph_raw" as it is
+  // right now and the meter's smoothed "fuel_lph", totals and fuel economy.
   // Returns the length, or 0 if the buffer is too small.
-  size_t toJson(uint32_t nowMs, uint32_t seq, int battMv, char* buf, size_t size) const;
+  size_t toJson(uint32_t nowMs, uint32_t seq, int battMv, char* buf, size_t size,
+                const FuelMeter* meter = nullptr) const;
 
  private:
   struct Value {

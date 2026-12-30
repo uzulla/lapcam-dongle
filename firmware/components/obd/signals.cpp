@@ -24,7 +24,7 @@ static const Signal kMazdaNc[] = {
 
 // Not broadcast, so asked from the engine ECU (7E0 / 7E8). From the community PID list
 // "NC_MX5_OBD_PIDS_REV_160602A" (and the Torque "Mazda MX5 NC" set for the pulse width).
-// With maf_gps and lambda, the decoder adds fuel_lph (see Decoder::toJson).
+// With maf_gps and lambda, the decoder adds fuel_lph (see Decoder::fuelFlowMilli).
 static const Poll kMazdaNcPolls[] = {
     {"inj_ms", 0x22, 0x1410, 2, 8, 1000, 0, 2, 100},   // injector pulse width, 0.008 ms per count
     {"maf_gps", 0x01, 0x10, 2, 1, 100, 0, 2, 100},     // mass air flow
@@ -182,7 +182,22 @@ bool Decoder::valueMilli(const char* key, uint32_t nowMs, int64_t& out) const {
   return false;
 }
 
-size_t Decoder::toJson(uint32_t nowMs, uint32_t seq, int battMv, char* buf, size_t size) const {
+// Fuel flow worked out from the air: fuel = air / (14.7 * lambda), petrol at 0.745 kg/L.
+//   L/h = maf[g/s] / (14.7 * lambda) * 3600 / 745
+bool Decoder::fuelFlowMilli(uint32_t nowMs, int64_t& out) const {
+  int64_t maf = -1, lambda = -1;
+  for (size_t i = 0; i < profile_.pollCount && i < kMaxPolls; i++) {
+    if (!pollFresh(i, nowMs)) continue;
+    if (strcmp(profile_.polls[i].key, "maf_gps") == 0) maf = pollMilli(i);
+    if (strcmp(profile_.polls[i].key, "lambda") == 0) lambda = pollMilli(i);
+  }
+  if (maf < 0 || lambda <= 0) return false;
+  out = maf * 7200000 / (lambda * 21903);
+  return true;
+}
+
+size_t Decoder::toJson(uint32_t nowMs, uint32_t seq, int battMv, char* buf, size_t size,
+                       const FuelMeter* meter) const {
   int w = snprintf(buf, size, "{\"type\":\"obd\",\"seq\":%lu,\"proto\":\"can11/%lu\",\"car\":\"%s\"",
                    static_cast<unsigned long>(seq), static_cast<unsigned long>(profile_.bitrate / 1000),
                    profile_.name);
@@ -195,23 +210,23 @@ size_t Decoder::toJson(uint32_t nowMs, uint32_t seq, int battMv, char* buf, size
     n = appendFixed(buf, size, n + w, milli(i), profile_.signals[i].decimals);
     if (!n) return 0;
   }
-  int64_t maf = -1, lambda = -1;
   for (size_t i = 0; i < profile_.pollCount && i < kMaxPolls; i++) {
     if (!pollFresh(i, nowMs)) continue;
     const Poll& p = profile_.polls[i];
-    if (strcmp(p.key, "maf_gps") == 0) maf = pollMilli(i);
-    if (strcmp(p.key, "lambda") == 0) lambda = pollMilli(i);
     w = snprintf(buf + n, size - n, ",\"%s\":", p.key);
     if (w <= 0 || static_cast<size_t>(w) >= size - n) return 0;
     n = appendFixed(buf, size, n + w, pollMilli(i), p.decimals);
     if (!n) return 0;
   }
-  // Fuel flow worked out from the air: fuel = air / (14.7 * lambda), petrol at 0.745 kg/L.
-  //   L/h = maf[g/s] / (14.7 * lambda) * 3600 / 745
-  if (maf >= 0 && lambda > 0) {
-    w = snprintf(buf + n, size - n, ",\"fuel_lph\":");
+  int64_t flow;
+  if (fuelFlowMilli(nowMs, flow)) {
+    w = snprintf(buf + n, size - n, meter ? ",\"fuel_lph_raw\":" : ",\"fuel_lph\":");
     if (w <= 0 || static_cast<size_t>(w) >= size - n) return 0;
-    n = appendFixed(buf, size, n + w, maf * 7200000 / (lambda * 21903), 2);
+    n = appendFixed(buf, size, n + w, flow, 2);
+    if (!n) return 0;
+  }
+  if (meter) {
+    n = meter->appendJson(buf, size, n);
     if (!n) return 0;
   }
   if (battMv >= 0) {

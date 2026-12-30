@@ -62,6 +62,9 @@ static std::atomic<int> battMv{-1};
 static std::atomic<const obd::Profile*> profile{nullptr};
 // Bumped when the profile changes or a survey is asked for: whatever the task is doing, it returns to its main loop.
 static std::atomic<uint32_t> interrupts{0};
+// Fuel used and distance since power-on or `fuel-reset`. Outlives a change of mode or a bus restart.
+static obd::FuelMeter fuelMeter;
+static std::atomic<bool> fuelResetAsked{false};
 static std::atomic<bool> surveyRequested{false};
 
 app::ObdStatus app::obdStatus() {
@@ -368,9 +371,15 @@ static void follow(const obd::Profile& p) {
     if (now - sentAt < kProfileSendMs) continue;
     sentAt = now;
     readBatt();
+    if (fuelResetAsked.exchange(false)) fuelMeter.reset();
     if (decoder.fresh(now)) {
       static char json[768];
-      const size_t n = decoder.toJson(now, seq++, battMv, json, sizeof(json));
+      int64_t flow = 0, speed = 0;
+      const bool haveFlow = decoder.fuelFlowMilli(now, flow);
+      const bool haveSpeed = decoder.valueMilli("speed_kmh", now, speed);
+      fuelMeter.update(now, haveFlow, flow, haveSpeed, speed);
+      // The totals only make sense for a car whose fuel flow is known.
+      const size_t n = decoder.toJson(now, seq++, battMv, json, sizeof(json), p.pollCount ? &fuelMeter : nullptr);
       if (n) {
         app::sendUdp(CONFIG_DONGLE_OBD_UDP_PORT, json, n);
         app::bleLive('o', json, n);
@@ -539,6 +548,8 @@ void app::carList() {
            static_cast<unsigned long>(obd::kProfiles[i].bitrate), static_cast<unsigned>(obd::kProfiles[i].count));
   }
 }
+
+void app::fuelReset() { fuelResetAsked = true; }
 
 void app::canSurvey() {
   surveyRequested = true;

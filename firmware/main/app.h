@@ -46,6 +46,8 @@ const char* carSet(const char* name);
 void carList();
 // Listens for a few seconds and prints every CAN id seen ("SURVEY ..." lines, then "SURVEY done").
 void canSurvey();
+// Starts the fuel and distance totals from zero.
+void fuelReset();
 
 void obdStart();
 ObdStatus obdStatus();

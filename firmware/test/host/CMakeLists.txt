@@ -12,6 +12,6 @@ add_executable(test_racebox test_racebox.cpp ${COMPONENTS}/racebox/racebox.cpp $
 target_include_directories(test_racebox PRIVATE ${COMPONENTS}/racebox/include ${UNITY_DIR})
 target_compile_options(test_racebox PRIVATE -Wall)
 
-add_executable(test_obd test_obd.cpp ${COMPONENTS}/obd/obd.cpp ${COMPONENTS}/obd/signals.cpp ${UNITY_DIR}/unity.c)
+add_executable(test_obd test_obd.cpp ${COMPONENTS}/obd/obd.cpp ${COMPONENTS}/obd/signals.cpp ${COMPONENTS}/obd/fuel.cpp ${UNITY_DIR}/unity.c)
 target_include_directories(test_obd PRIVATE ${COMPONENTS}/obd/include ${UNITY_DIR})
 target_compile_options(test_obd PRIVATE -Wall)

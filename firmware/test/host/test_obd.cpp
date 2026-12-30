@@ -470,6 +470,15 @@ static void test_profile_polls() {
   // 20 g/s of air at lambda 1: 20 / 14.7 * 3600 / 745 = 6.57 L/h.
   TEST_ASSERT_NOT_NULL(strstr(json, "\"inj_ms\":4.00,\"maf_gps\":20.00,\"lambda\":1.000,\"fuel_lph\":6.57}"));
 
+  // With a meter: the flow as it is right now under another name, then the meter's values.
+  obd::FuelMeter meter;
+  TEST_ASSERT_TRUE(d.fuelFlowMilli(now, v));
+  TEST_ASSERT_EQUAL(6574, v);
+  meter.update(now, true, 3000, true, 60000);
+  meter.update(now + 40, true, 5000, true, 60000);
+  TEST_ASSERT_GREATER_THAN(0, d.toJson(now, 1, -1, json, sizeof(json), &meter));
+  TEST_ASSERT_NOT_NULL(strstr(json, "\"lambda\":1.000,\"fuel_lph_raw\":6.57,\"fuel_lph\":4.00,\"fuel_l\":0.000,\"trip_km\":0.00}"));
+
   // A value the ECU refuses is asked for rarely; the others go on, and fuel_lph does not need it.
   refusePulseWidth = true;
   now += obd::Decoder::kPollStaleMs;
@@ -502,6 +511,105 @@ static void test_profile_polls() {
   TEST_ASSERT_TRUE(d.nextRequest(now + 1, tx));
 }
 
+// Fuel used, distance and fuel economy from the flow and the speed.
+static void test_fuel_meter() {
+  obd::FuelMeter m;
+  int64_t v;
+  char json[256];
+  TEST_ASSERT_FALSE(m.flowMilli(v));
+  TEST_ASSERT_FALSE(m.economyMilli(v));
+  size_t n = m.appendJson(json, sizeof(json), 0);
+  json[n] = '\0';
+  TEST_ASSERT_EQUAL_STRING(",\"fuel_l\":0.000,\"trip_km\":0.00", json);
+
+  // 100 s at 7.2 L/h and 72 km/h: 0.2 L, 2 km, 10 km/L.
+  uint32_t now = 1000000;
+  auto drive = [&](uint32_t ms, int lph, int kmh) {
+    for (const uint32_t end = now + ms; now < end; now += 40) m.update(now, true, lph, true, kmh);
+  };
+  drive(100000, 7200, 72000);
+  TEST_ASSERT_INT_WITHIN(1, 200, m.fuelMilliL());
+  TEST_ASSERT_INT_WITHIN(2, 2000, m.distanceM());
+  TEST_ASSERT_TRUE(m.economyMilli(v));
+  TEST_ASSERT_EQUAL(10000, v);
+  TEST_ASSERT_TRUE(m.economyMilli1m(v));
+  TEST_ASSERT_EQUAL(10000, v);
+  TEST_ASSERT_TRUE(m.economyMilli1h(v));
+  TEST_ASSERT_EQUAL(10000, v);
+  TEST_ASSERT_TRUE(m.flowMilli(v));
+  TEST_ASSERT_EQUAL(7200, v);
+
+  // Then 60 s at half the speed: the last minute is 5 km/L, the whole 2.6 km / 0.32 L.
+  drive(60000, 7200, 36000);
+  TEST_ASSERT_TRUE(m.economyMilli1m(v));
+  TEST_ASSERT_INT_WITHIN(60, 5000, v);
+  TEST_ASSERT_TRUE(m.economyMilli(v));
+  TEST_ASSERT_INT_WITHIN(5, 8125, v);
+  TEST_ASSERT_TRUE(m.economyMilli1h(v));
+  TEST_ASSERT_INT_WITHIN(5, 8125, v);
+  n = m.appendJson(json, sizeof(json), 0);
+  json[n] = '\0';
+  TEST_ASSERT_EQUAL_STRING(
+      ",\"fuel_lph\":7.20,\"fuel_l\":0.320,\"trip_km\":2.60,\"km_per_l\":8.1,\"km_per_l_1m\":5.0,\"km_per_l_1h\":8.1", json);
+  TEST_ASSERT_EQUAL(0, m.appendJson(json, n, 0));
+
+  // The displayed flow is the mean of the last 100 ms (three updates 40 ms apart).
+  m.update(now, true, 10200, true, 36000);
+  TEST_ASSERT_TRUE(m.flowMilli(v));
+  TEST_ASSERT_EQUAL(8200, v);
+  now += 40;
+  m.update(now, true, 10200, true, 36000);
+  now += 40;
+  m.update(now, true, 10200, true, 36000);
+  TEST_ASSERT_TRUE(m.flowMilli(v));
+  TEST_ASSERT_EQUAL(10200, v);
+  now += 40;
+
+  // A gap (engine off, dongle not hearing the car) adds nothing; without a flow there is none to show.
+  const int64_t fuel = m.fuelMilliL(), dist = m.distanceM();
+  now += 30000;
+  m.update(now, true, 7200, true, 72000);
+  TEST_ASSERT_EQUAL(fuel, m.fuelMilliL());
+  now += 40;
+  m.update(now, false, 0, true, 72000);
+  TEST_ASSERT_FALSE(m.flowMilli(v));
+  TEST_ASSERT_EQUAL(dist, m.distanceM());
+  // Flow without speed: the fuel counts, the fuel economy does not move.
+  TEST_ASSERT_TRUE(m.economyMilli(v));
+  const int64_t economy = v;
+  now += 40;
+  m.update(now, true, 36000, false, 0);
+  now += 40;
+  m.update(now, true, 36000, false, 0);
+  TEST_ASSERT_GREATER_THAN(fuel, m.fuelMilliL() + 1);
+  TEST_ASSERT_TRUE(m.economyMilli(v));
+  TEST_ASSERT_EQUAL(economy, v);
+
+  // The minute and the hour forget; the total does not.
+  drive(61000, 3600, 72000);  // 20 km/L
+  TEST_ASSERT_TRUE(m.economyMilli1m(v));
+  TEST_ASSERT_EQUAL(20000, v);
+  drive(3600000, 3600, 72000);
+  TEST_ASSERT_TRUE(m.economyMilli1h(v));
+  TEST_ASSERT_EQUAL(20000, v);
+  TEST_ASSERT_TRUE(m.economyMilli(v));
+  TEST_ASSERT_LESS_THAN(20000, v);
+  // Standing with the engine running: 0 km/L. Coasting with next to no fuel: capped.
+  drive(61000, 1000, 0);
+  TEST_ASSERT_TRUE(m.economyMilli1m(v));
+  TEST_ASSERT_EQUAL(0, v);
+  drive(61000, 100, 150000);
+  TEST_ASSERT_TRUE(m.economyMilli1m(v));
+  TEST_ASSERT_EQUAL(obd::FuelMeter::kMaxKmPerLMilli, v);
+  drive(61000, 0, 150000);
+  TEST_ASSERT_FALSE(m.economyMilli1m(v));
+
+  m.reset();
+  TEST_ASSERT_EQUAL(0, m.fuelMilliL());
+  TEST_ASSERT_EQUAL(0, m.distanceM());
+  TEST_ASSERT_FALSE(m.economyMilli1h(v));
+}
+
 // Every profile fits the decoder and the datagram, with every value at its widest.
 static void test_profiles_fit() {
   for (size_t i = 0; i < obd::kProfileCount; i++) {
@@ -519,8 +627,11 @@ static void test_profiles_fit() {
       d.onFrame(frame(p.respId, false, s22 ? std::vector<uint8_t>{0x05, 0x62, tx.data[2], tx.data[3], 0xFF, 0xFF}
                                            : std::vector<uint8_t>{0x04, 0x41, tx.data[2], 0xFF, 0xFF}), now);
     }
+    // A meter after a long, thirsty drive.
+    obd::FuelMeter meter;
+    for (uint32_t now = 0; now < 36000000; now += 200) meter.update(now, true, 999990, true, 999900);
     char json[768];
-    const size_t n = d.toJson(0, 4000000000u, 65000, json, sizeof(json));
+    const size_t n = d.toJson(0, 4000000000u, 65000, json, sizeof(json), &meter);
     TEST_ASSERT_GREATER_THAN(0, n);
     TEST_ASSERT_LESS_THAN(700, n);
   }
@@ -539,6 +650,7 @@ int main() {
   RUN_TEST(test_profile_mazda_nc);
   RUN_TEST(test_signal_kinds);
   RUN_TEST(test_profile_polls);
+  RUN_TEST(test_fuel_meter);
   RUN_TEST(test_profiles_fit);
   return UNITY_END();
 }

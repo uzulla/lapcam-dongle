@@ -949,6 +949,7 @@ static void dataTask(void*) {
 //   car-list                             car profiles in this firmware
 //   car-set <name>                       use a car profile: only listen to the car's own frames
 //   car-clear                            no profile: OBD-II polling
+//   fuel-reset                           start the fuel used / distance totals from zero
 //   can-survey                           list the CAN ids on the bus (listens for 3 s)
 
 static void handleCommand(char* line) {
@@ -1004,6 +1005,9 @@ static void handleCommand(char* line) {
     } else {
       app::reply("OK car %s", name[0] ? name : "(none)");
     }
+  } else if (strcmp(line, "fuel-reset") == 0) {
+    app::fuelReset();
+    app::reply("OK fuel reset");
   } else if (strcmp(line, "can-survey") == 0) {
     app::canSurvey();
     app::reply("OK survey started");
