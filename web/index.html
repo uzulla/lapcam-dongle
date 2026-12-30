@@ -43,6 +43,9 @@
   th { color: var(--muted); font-weight: 500; }
   td.data { font-family: ui-monospace, Menlo, monospace; }
   .scroll { overflow-x: auto; }
+  ul.nets { list-style: none; padding: 0; margin: 0 0 8px; }
+  ul.nets li { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 6px 0; border-bottom: 1px solid var(--line); }
+  ul.nets li:last-child { border-bottom: 0; }
   pre#log { font-size: 12px; max-height: 160px; overflow: auto; margin: 0; white-space: pre-wrap; color: var(--muted); }
   #unsupported { display: none; }
 </style>
@@ -111,12 +114,14 @@
 
 <section>
   <h2>Wi-Fi 接続先（NVS）</h2>
+  <p class="muted" style="margin:0 0 8px;font-size:14px">lapcam と同じネットワークを登録します。8 件まで覚え、その場で見つかった中でいちばん電波の強いものに繋ぎます。</p>
+  <ul class="nets" id="nets"><li class="muted">—</li></ul>
   <label for="ssid">SSID</label>
-  <input id="ssid" autocapitalize="off" autocomplete="off" placeholder="lapcam と同じネットワーク">
+  <input id="ssid" autocapitalize="off" autocomplete="off">
   <label for="pass">パスフレーズ（なしなら空）</label>
   <input id="pass" type="password" autocapitalize="off" autocomplete="off">
   <div class="row" style="margin-top:10px">
-    <button id="setwifi" class="primary" disabled>保存して接続</button>
+    <button id="setwifi" class="primary" disabled>登録</button>
     <span id="wifi_msg" class="muted"></span>
   </div>
 </section>
@@ -180,6 +185,7 @@ $('connect').onclick = async () => {
     setConnected(true);
     log('接続しました');
     await command('car-list');
+    await command('wifi-list');
   } catch (e) {
     log(`接続失敗: ${e.message}`);
   }
@@ -233,8 +239,10 @@ function showStatus(s) {
   const [ot, oc] = OBD_STATES[o.state] || [o.state, 'muted'];
   const car = o.car ? `車種 ${esc(o.car)}` : 'OBD-II の問い合わせ';
   const wifi = !s.wifi_configured ? '<span class="warn">未設定</span>'
-             : s.ip && s.ip !== '0.0.0.0' ? `<span class="ok">${esc(s.ip)}</span> <span class="muted">${s.wifi_rssi} dBm</span>`
-             : '<span class="warn">接続中…</span>';
+             : s.ip && s.ip !== '0.0.0.0' ? `<span class="ok">${esc(s.ip)}</span> <span class="muted">${esc(s.wifi_ssid || '')}　${s.wifi_rssi} dBm</span>`
+             : s.wifi_ssid ? `<span class="warn">"${esc(s.wifi_ssid)}" に接続中…</span>`
+             : '<span class="warn">登録したネットワークを探しています…</span>';
+  if (wifiSsid !== (s.wifi_ssid || '')) { wifiSsid = s.wifi_ssid || ''; showNets(); }
   const up = Math.floor(s.uptime_ms / 1000);
   const rows = [
     ['RaceBox', rb + ` <span class="muted">${s.data_packets} 件</span>`],
@@ -320,7 +328,40 @@ setInterval(() => {
 
 // ---- コンソールの返事 ----
 let surveyRows = null;
+let nets = null, netsNext = [], wifiSsid = '';
+
+function showNets() {
+  const ul = $('nets');
+  ul.innerHTML = '';
+  if (!nets) { ul.innerHTML = '<li class="muted">—</li>'; return; }
+  if (!nets.length) { ul.innerHTML = '<li class="muted">登録なし</li>'; return; }
+  for (const n of nets) {
+    const li = document.createElement('li');
+    const using = n.ssid === wifiSsid ? ' <span class="ok">使用中</span>' : '';
+    li.innerHTML = `<span>${esc(n.ssid)}${using}${n.open ? ' <span class="muted">パスフレーズなし</span>' : ''}</span>`;
+    const del = document.createElement('button');
+    del.textContent = '削除';
+    del.onclick = async () => {
+      if (!confirm(`"${n.ssid}" を削除します。`)) return;
+      try { await command(`wifi-del\t${n.ssid}`); await command('wifi-list'); }
+      catch (e) { log(`削除に失敗: ${e.message}`); }
+    };
+    li.appendChild(del);
+    ul.appendChild(li);
+  }
+}
+
 function onLine(line) {
+  if (line.startsWith('WIFI\t')) {
+    const [, ssid, kind] = line.split('\t');
+    netsNext.push({ ssid, open: kind === 'open' });
+    return;
+  }
+  if (line === 'OK wifi-list') {
+    nets = netsNext; netsNext = [];
+    showNets();
+    return;
+  }
   if (line.startsWith('CAR ')) {
     const [name, title] = line.slice(4).split('\t');
     const sel = $('car_sel');
@@ -376,11 +417,14 @@ $('setwifi').onclick = async () => {
   if (/[\t\n]/.test(ssid + pass)) { $('wifi_msg').textContent = 'タブと改行は使えません'; return; }
   $('setwifi').disabled = true;
   try {
-    if (!demo) await gatt(() => ch.wifi.writeValueWithResponse(enc.encode(`${ssid}\t${pass}`)));
-    $('wifi_msg').textContent = `"${ssid}" を保存しました。繋がると上の「状態」に IP が出ます`;
-    log(`Wi-Fi "${ssid}" を保存`);
+    if (demo) demoNets = demoNets.filter(n => n.ssid !== ssid).concat({ ssid, open: !pass });
+    else await gatt(() => ch.wifi.writeValueWithResponse(enc.encode(`${ssid}\t${pass}`)));
+    await command('wifi-list');
+    $('ssid').value = ''; $('pass').value = '';
+    $('wifi_msg').textContent = `"${ssid}" を登録しました。繋がると上の「状態」に IP が出ます`;
+    log(`Wi-Fi "${ssid}" を登録`);
   } catch (e) {
-    $('wifi_msg').textContent = `失敗: ${e.message}（SSID は 32 バイト、パスフレーズは 64 バイトまで）`;
+    $('wifi_msg').textContent = `失敗: ${e.message}（SSID は 32 バイト、パスフレーズは 64 バイトまで。最大 8 件）`;
     log(`Wi-Fi の保存に失敗: ${e.message}`);
   } finally {
     $('setwifi').disabled = false;
@@ -393,6 +437,8 @@ function demoCommand(line) {
   if (line === 'car-list') { say('CAR mazda-nc\tMazda MX-5 / Roadster NC\t500000 bit/s\t13 values', 50); say('OK', 60); }
   else if (line.startsWith('car-set ')) { demoCar = line.slice(8); say(`OK car ${demoCar}`, 50); }
   else if (line === 'car-clear') { demoCar = ''; say('OK car (none)', 50); }
+  else if (line === 'wifi-list') { demoNets.forEach((n, i) => say(`WIFI\t${n.ssid}\t${n.open ? 'open' : 'secured'}`, 40 + i)); say('OK wifi-list', 60); }
+  else if (line.startsWith('wifi-del\t')) { demoNets = demoNets.filter(n => n.ssid !== line.slice(9)); say('OK wifi deleted', 30); }
   else if (line === 'can-survey') {
     say('OK survey started', 50);
     const ids = [['081', 100, 4, '00 EF FF 38'], ['085', 100, 8, '00 66 00 00 00 00 00 00'], ['201', 100, 8, '32 C8 00 00 57 44 5B FF'],
@@ -403,9 +449,11 @@ function demoCommand(line) {
   return Promise.resolve();
 }
 let demoCar = 'mazda-nc';
+let demoNets = [{ ssid: 'HomeAP', open: false }, { ssid: 'lapcam-pit', open: false }, { ssid: 'TrackGuest', open: true }];
 if (demo) {
   setConnected(true);
   command('car-list');
+  command('wifi-list');
   const t0 = performance.now();
   let seq = 0;
   setInterval(() => {
@@ -428,7 +476,7 @@ if (demo) {
   }, 500);
   setInterval(() => {
     onMessage('s', JSON.stringify({ type: 'status', uptime_ms: Math.round(performance.now() - t0) + 754000, ble: 'connected', device: 'RaceBox Mini 0123456789',
-      data_packets: seq * 5, udp_errors: 0, wifi_configured: true, wifi_rssi: -58, ip: '192.168.11.38', free_heap: 66800,
+      data_packets: seq * 5, udp_errors: 0, wifi_configured: true, wifi_ssid: 'lapcam-pit', wifi_rssi: -58, ip: '192.168.11.38', free_heap: 66800,
       obd: { state: 'running', car: demoCar, ecu: demoCar ? '0' : '7E8', can_frames: seq * 204, bus_errors: 0, messages: seq * 5, batt_mv: 14100 } }));
   }, 1000);
 }

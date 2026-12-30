@@ -20,6 +20,7 @@
 #include "esp_wifi.h"
 #include "esp_mac.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/stream_buffer.h"
 #include "freertos/task.h"
 #include "host/ble_hs.h"
@@ -58,8 +59,8 @@ static std::atomic<uint32_t> broadcastAddr{0};
 static uint32_t apBroadcastAddr = 0;
 static std::atomic<int> apClients{0};
 static std::atomic<uint32_t> udpErrors{0};
-static bool wifiConfigured = false;
-static char wifiSsid[33];  // configured SSID, "" if none
+static std::atomic<bool> wifiConfigured{false};  // at least one network is saved
+static char wifiSsid[33];  // the network being joined or joined, "" while looking
 
 // ---------------------------------------------------------------------------
 // UDP
@@ -87,55 +88,173 @@ void app::sendUdp(uint16_t port, const char* buf, size_t len) {
 static void updateWifiLed() { app::setLed(app::Led::Connected, broadcastAddr != 0 || apClients > 0); }
 
 // ---------------------------------------------------------------------------
-// Wi-Fi (credentials in NVS namespace "wifi", keys "ssid"/"pass")
+// Wi-Fi. Up to kMaxNets networks are remembered (NVS namespace "wifi", keys "n0".."n7", each
+// "<ssid>\t<password>"); the dongle scans and joins the known one with the strongest signal, so
+// the same dongle works at home and at the track without setting it again. A network that hides
+// its SSID is not found.
 
-// Validates and stores credentials. Returns an error message, or nullptr.
+static constexpr int kMaxNets = 8;
+struct WifiNet {
+  char ssid[33];
+  char pass[65];
+};
+static WifiNet nets[kMaxNets];
+static int netCount = 0;
+// Guards nets / netCount: the console, the BLE host task and the Wi-Fi event task all use them.
+static SemaphoreHandle_t netsLock;
+static esp_timer_handle_t wifiRetryTimer;
+
+static void netKey(int i, char* key) { snprintf(key, 4, "n%d", i); }
+
+// Rewrites all slots from `nets`. Call with netsLock held.
+static bool storeNets() {
+  nvs_handle_t h;
+  if (nvs_open("wifi", NVS_READWRITE, &h) != ESP_OK) return false;
+  bool ok = nvs_erase_all(h) == ESP_OK;
+  for (int i = 0; ok && i < netCount; i++) {
+    char key[4], value[sizeof(WifiNet) + 1];
+    netKey(i, key);
+    snprintf(value, sizeof(value), "%s\t%s", nets[i].ssid, nets[i].pass);
+    ok = nvs_set_str(h, key, value) == ESP_OK;
+  }
+  ok = ok && nvs_commit(h) == ESP_OK;
+  nvs_close(h);
+  return ok;
+}
+
+static void loadNets() {
+  nvs_handle_t h;
+  netCount = 0;
+  if (nvs_open("wifi", NVS_READONLY, &h) != ESP_OK) return;
+  for (int i = 0; i < kMaxNets; i++) {
+    char key[4], value[sizeof(WifiNet) + 1];
+    size_t len = sizeof(value);
+    netKey(i, key);
+    if (nvs_get_str(h, key, value, &len) != ESP_OK) continue;
+    char* tab = strchr(value, '\t');
+    if (!tab || tab == value || tab - value > 32) continue;
+    *tab = '\0';
+    strlcpy(nets[netCount].ssid, value, sizeof(nets[netCount].ssid));
+    strlcpy(nets[netCount].pass, tab + 1, sizeof(nets[netCount].pass));
+    netCount++;
+  }
+  // The single network of earlier firmware (keys "ssid" / "pass"); rewritten on the next change.
+  if (!netCount) {
+    size_t ssidLen = sizeof(nets[0].ssid), passLen = sizeof(nets[0].pass);
+    if (nvs_get_str(h, "ssid", nets[0].ssid, &ssidLen) == ESP_OK && nets[0].ssid[0]) {
+      if (nvs_get_str(h, "pass", nets[0].pass, &passLen) != ESP_OK) nets[0].pass[0] = '\0';
+      netCount = 1;
+    }
+  }
+  nvs_close(h);
+}
+
+// Adds a network, or replaces the password of one already known. Returns an error message, or nullptr.
 static const char* saveWifiCredentials(const char* ssid, const char* pass) {
   const size_t ssidLen = strlen(ssid);
   const size_t passLen = strlen(pass);
   if (ssidLen == 0 || ssidLen > 32) return "SSID must be 1-32 bytes";
   if (passLen > 64) return "password must be at most 64 bytes";
-  nvs_handle_t h;
-  if (nvs_open("wifi", NVS_READWRITE, &h) != ESP_OK) return "nvs open failed";
-  const bool ok = nvs_set_str(h, "ssid", ssid) == ESP_OK && nvs_set_str(h, "pass", pass) == ESP_OK &&
-                  nvs_commit(h) == ESP_OK;
-  nvs_close(h);
-  return ok ? nullptr : "nvs write failed";
-}
-
-static void clearWifiCredentials() {
-  nvs_handle_t h;
-  if (nvs_open("wifi", NVS_READWRITE, &h) == ESP_OK) {
-    nvs_erase_all(h);
-    nvs_commit(h);
-    nvs_close(h);
+  if (strchr(ssid, '\t') || strchr(pass, '\t')) return "tabs are not allowed";
+  xSemaphoreTake(netsLock, portMAX_DELAY);
+  const char* err = nullptr;
+  int i = 0;
+  while (i < netCount && strcmp(nets[i].ssid, ssid) != 0) i++;
+  if (i == kMaxNets) {
+    err = "8 networks are saved already; delete one first";
+  } else {
+    strlcpy(nets[i].ssid, ssid, sizeof(nets[i].ssid));
+    strlcpy(nets[i].pass, pass, sizeof(nets[i].pass));
+    if (i == netCount) netCount++;
+    if (!storeNets()) err = "nvs write failed";
   }
+  xSemaphoreGive(netsLock);
+  return err;
 }
 
-static void applyWifiConfig() {
-  wifi_config_t cfg = {};
-  nvs_handle_t h;
-  size_t ssidLen = sizeof(cfg.sta.ssid);
-  size_t passLen = sizeof(cfg.sta.password);
-  wifiConfigured = false;
-  if (nvs_open("wifi", NVS_READONLY, &h) == ESP_OK) {
-    wifiConfigured =
-        nvs_get_str(h, "ssid", reinterpret_cast<char*>(cfg.sta.ssid), &ssidLen) == ESP_OK &&
-        cfg.sta.ssid[0];
-    if (nvs_get_str(h, "pass", reinterpret_cast<char*>(cfg.sta.password), &passLen) != ESP_OK) {
-      cfg.sta.password[0] = '\0';
+// Forgets one network (`ssid`), or all of them (nullptr). Returns an error message, or nullptr.
+static const char* deleteWifiNetwork(const char* ssid) {
+  xSemaphoreTake(netsLock, portMAX_DELAY);
+  const char* err = nullptr;
+  if (!ssid) {
+    netCount = 0;
+  } else {
+    int i = 0;
+    while (i < netCount && strcmp(nets[i].ssid, ssid) != 0) i++;
+    if (i == netCount) {
+      err = "no such network";
+    } else {
+      for (; i + 1 < netCount; i++) nets[i] = nets[i + 1];
+      netCount--;
     }
-    nvs_close(h);
   }
-  snprintf(wifiSsid, sizeof(wifiSsid), "%s", wifiConfigured ? (const char*)cfg.sta.ssid : "");
-  esp_wifi_disconnect();
-  if (!wifiConfigured) {
-    ESP_LOGW(TAG, "Wi-Fi not configured; run tools/set-wifi.py");
+  if (!err && !storeNets()) err = "nvs write failed";
+  xSemaphoreGive(netsLock);
+  return err;
+}
+
+// One "WIFI\t<ssid>\t<open|secured>" line per saved network (never the password).
+static void listWifiNetworks() {
+  xSemaphoreTake(netsLock, portMAX_DELAY);
+  WifiNet copy[kMaxNets];
+  const int n = netCount;
+  memcpy(copy, nets, sizeof(copy));
+  xSemaphoreGive(netsLock);
+  for (int i = 0; i < n; i++) app::reply("WIFI\t%s\t%s", copy[i].ssid, copy[i].pass[0] ? "secured" : "open");
+}
+
+static void scheduleWifiScan(uint32_t ms) {
+  esp_timer_stop(wifiRetryTimer);
+  esp_timer_start_once(wifiRetryTimer, ms * 1000ULL);
+}
+
+// Looks for the saved networks; onWifiEvent joins the strongest one when the scan is done.
+static void startWifiScan(void*) {
+  if (!wifiConfigured || broadcastAddr != 0) return;
+  if (esp_wifi_scan_start(nullptr, false) != ESP_OK) scheduleWifiScan(3000);  // busy (connecting): later
+}
+
+static void onWifiScanDone() {
+  static wifi_ap_record_t found[24];
+  uint16_t count = sizeof(found) / sizeof(found[0]);
+  if (esp_wifi_scan_get_ap_records(&count, found) != ESP_OK) count = 0;
+  wifi_config_t cfg = {};
+  int best = -1;
+  xSemaphoreTake(netsLock, portMAX_DELAY);
+  for (int i = 0; i < count; i++) {
+    if (best >= 0 && found[i].rssi <= found[best].rssi) continue;
+    for (int k = 0; k < netCount; k++) {
+      if (strcmp(reinterpret_cast<const char*>(found[i].ssid), nets[k].ssid) != 0) continue;
+      best = i;
+      strlcpy(reinterpret_cast<char*>(cfg.sta.ssid), nets[k].ssid, sizeof(cfg.sta.ssid));
+      strlcpy(reinterpret_cast<char*>(cfg.sta.password), nets[k].pass, sizeof(cfg.sta.password));
+    }
+  }
+  xSemaphoreGive(netsLock);
+  if (best < 0) {
+    wifiSsid[0] = '\0';
+    scheduleWifiScan(10000);  // none of them is here: look again in a while
     return;
   }
-  ESP_LOGI(TAG, "Wi-Fi connecting to \"%s\"", cfg.sta.ssid);
-  ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &cfg));
-  esp_wifi_connect();
+  snprintf(wifiSsid, sizeof(wifiSsid), "%s", cfg.sta.ssid);
+  ESP_LOGI(TAG, "Wi-Fi connecting to \"%s\" (%d dBm)", cfg.sta.ssid, found[best].rssi);
+  if (esp_wifi_set_config(WIFI_IF_STA, &cfg) != ESP_OK || esp_wifi_connect() != ESP_OK) scheduleWifiScan(3000);
+}
+
+// After the saved networks changed (and at start-up): drop the link and look again.
+static void applyWifiConfig() {
+  xSemaphoreTake(netsLock, portMAX_DELAY);
+  wifiConfigured = netCount > 0;
+  xSemaphoreGive(netsLock);
+  wifiSsid[0] = '\0';
+  esp_timer_stop(wifiRetryTimer);
+  if (broadcastAddr != 0) {
+    esp_wifi_disconnect();  // the disconnect event starts the scan
+  } else if (wifiConfigured) {
+    scheduleWifiScan(200);
+  } else {
+    ESP_LOGW(TAG, "Wi-Fi not configured; use the phone page or tools/set-wifi.py");
+  }
 }
 
 static void refreshApClients() {
@@ -151,7 +270,9 @@ static void onWifiEvent(void*, esp_event_base_t base, int32_t id, void* data) {
   } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
     broadcastAddr = 0;
     updateWifiLed();
-    if (wifiConfigured) esp_wifi_connect();
+    if (wifiConfigured) scheduleWifiScan(1000);  // gone, or the password was wrong: look again
+  } else if (base == WIFI_EVENT && id == WIFI_EVENT_SCAN_DONE) {
+    onWifiScanDone();
   } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
     const auto* ev = static_cast<ip_event_got_ip_t*>(data);
     const uint32_t bcast = ev->ip_info.ip.addr | ~ev->ip_info.netmask.addr;
@@ -191,6 +312,9 @@ static void initWifi() {
   if (esp_netif_get_ip_info(apNetif, &apIp) == ESP_OK) apBroadcastAddr = apIp.ip.addr | ~apIp.netmask.addr;
   ESP_ERROR_CHECK(esp_wifi_start());
   ESP_LOGI(TAG, "AP \"%s\" password \"%s\" at " IPSTR, DONGLE_AP_SSID, DONGLE_AP_PASSWORD, IP2STR(&apIp.ip));
+  const esp_timer_create_args_t retry = {.callback = startWifiScan, .name = "wifi_scan"};
+  ESP_ERROR_CHECK(esp_timer_create(&retry, &wifiRetryTimer));
+  loadNets();
   applyWifiConfig();
 
   udpSock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
@@ -717,20 +841,22 @@ static void sendStatus() {
 
   // The esp32-racebox members, then the OBD side.
   const app::ObdStatus obd = app::obdStatus();
+  char ssid[sizeof(wifiSsid) * 6];
+  racebox::jsonEscape(wifiSsid, ssid, sizeof(ssid));
   static char json[racebox::kMaxUdpPayload + 1];
   const int n = snprintf(
       json, sizeof(json),
       "{\"type\":\"status\",\"uptime_ms\":%lu,\"ble\":\"%s\",\"device\":\"%s\","
       "\"data_packets\":%lu,\"other_packets\":%lu,\"checksum_errors\":%lu,"
       "\"length_errors\":%lu,\"dropped_bytes\":%lu,\"udp_errors\":%lu,"
-      "\"wifi_configured\":%s,\"wifi_rssi\":%d,\"ip\":\"" IPSTR "\",\"free_heap\":%lu,"
+      "\"wifi_configured\":%s,\"wifi_ssid\":\"%s\",\"wifi_rssi\":%d,\"ip\":\"" IPSTR "\",\"free_heap\":%lu,"
       "\"obd\":{\"state\":\"%s\",\"car\":\"%s\",\"ecu\":\"%lX\",\"can_frames\":%lu,\"bus_errors\":%lu,"
       "\"responses\":%lu,\"timeouts\":%lu,\"messages\":%lu,\"batt_mv\":%d}}",
       (unsigned long)(esp_timer_get_time() / 1000), kStates[static_cast<int>(state)],
       state == BleState::Scanning ? "" : targetName, (unsigned long)dataPackets,
       (unsigned long)otherPackets, (unsigned long)parser.checksumErrors(),
       (unsigned long)parser.lengthErrors(), (unsigned long)droppedBytes.load(),
-      (unsigned long)udpErrors.load(), wifiConfigured ? "true" : "false", rssi, IP2STR(&ip.ip),
+      (unsigned long)udpErrors.load(), wifiConfigured.load() ? "true" : "false", ssid, rssi, IP2STR(&ip.ip),
       (unsigned long)esp_get_free_heap_size(), app::obdStateName(obd.state), obd.car,
       (unsigned long)obd.ecu,
       (unsigned long)obd.canFrames, (unsigned long)obd.busErrors, (unsigned long)obd.responses,
@@ -765,8 +891,10 @@ static void dataTask(void*) {
 
 // ---------------------------------------------------------------------------
 // Serial console commands (one per line):
-//   wifi-set<TAB><ssid><TAB><password>   save credentials to NVS and reconnect
-//   wifi-clear                           erase credentials
+//   wifi-set<TAB><ssid><TAB><password>   remember a network (or change its password) and reconnect
+//   wifi-del<TAB><ssid>                  forget one network
+//   wifi-clear                           forget all networks
+//   wifi-list                            saved networks, one "WIFI<TAB>ssid<TAB>open|secured" line each
 //   ble-disconnect                       drop the BLE link (it reconnects by itself)
 //   car-list                             car profiles in this firmware
 //   car-set <name>                       use a car profile: only listen to the car's own frames
@@ -788,8 +916,18 @@ static void handleCommand(char* line) {
     }
     app::reply("OK wifi saved");
     applyWifiConfig();
+  } else if (strncmp(line, "wifi-del\t", 9) == 0) {
+    if (const char* err = deleteWifiNetwork(line + 9)) {
+      app::reply("ERR %s", err);
+      return;
+    }
+    app::reply("OK wifi deleted");
+    applyWifiConfig();
+  } else if (strcmp(line, "wifi-list") == 0) {
+    listWifiNetworks();
+    app::reply("OK wifi-list");
   } else if (strcmp(line, "wifi-clear") == 0) {
-    clearWifiCredentials();
+    deleteWifiNetwork(nullptr);
     app::reply("OK wifi cleared");
     applyWifiConfig();
   } else if (strcmp(line, "ble-disconnect") == 0) {
@@ -863,6 +1001,7 @@ static void initLeds() {
 // ---------------------------------------------------------------------------
 
 extern "C" void app_main() {
+  netsLock = xSemaphoreCreateMutex();
   esp_err_t err = nvs_flash_init();
   if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
     ESP_ERROR_CHECK(nvs_flash_erase());

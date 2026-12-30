@@ -6,7 +6,7 @@
 """Talk to the dongle's BLE service from a PC (the phone page web/index.html uses the same service).
 
     uv run tools/ble-config.py status      # RaceBox link, OBD state, Wi-Fi SSID, connected?, IP
-    uv run tools/ble-config.py wifi-set    # prompts for SSID and password, saved to NVS
+    uv run tools/ble-config.py wifi-set    # prompts for SSID and password; added to the saved networks
 
 The link is not encrypted: the password crosses the air in the clear, within BLE range.
 """

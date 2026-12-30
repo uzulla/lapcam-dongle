@@ -93,7 +93,7 @@ mise run can:survey            # 3 秒聞いて、流れている CAN ID と頻�
 - **車**: 回転数・車速と、アクセル・スロットル・噴射パルス幅・燃料流量のバー、届いているその他の値すべて (1 秒に 5 回)。バーの右端は噴射パルス幅が 20 ms、燃料流量が 50 L/h
 - **RaceBox**: 測位、速度、位置、G、ジャイロ (1 秒に 2 回)
 - **車種**: プロファイルの選択、流れている CAN の調査 (`can-survey` の結果を表で)
-- **Wi-Fi**: 接続先の登録
+- **Wi-Fi**: 接続先の登録と削除 (8 件まで)、どれに繋がっているか
 
 | 端末 | ブラウザ | |
 |---|---|---|
@@ -112,9 +112,9 @@ Web Bluetooth は HTTPS のページでしか動かないので、GitHub Pages (
 | 特性 | UUID | |
 |---|---|---|
 | status | `9b3c0002-…` | read: `{"racebox":"connected","racebox_device":"…","obd":"running","wifi_ssid":"…","wifi_connected":true,"ip":"…"}` |
-| wifi | `9b3c0003-…` | write: `<ssid>\t<password>`。NVS に保存してすぐ繋ぎ直す |
+| wifi | `9b3c0003-…` | write: `<ssid>\t<password>`。接続先に足して (同じ SSID があればパスフレーズを替えて) 繋ぎ直す。一覧と削除は command の `wifi-list` / `wifi-del<TAB>ssid` |
 | live | `9b3c0004-…` | notify: UDP に流しているものを間引いたものと、コマンドの返事。1 つの通知は `[種類][番号 \| 最後なら 0x80][中身]` で、種類は `o` (obd)・`r` (racebox)・`s` (status) が JSON、`l` がコンソールの 1 行。MTU に入らないものは番号順の複数の通知に分かれる |
-| command | `9b3c0005-…` | write: コンソールのコマンド 1 行 (`car-list`、`car-set <名前>`、`car-clear`、`can-survey` など)。返事は live の `l` |
+| command | `9b3c0005-…` | write: コンソールのコマンド 1 行 (`car-list`、`car-set <名前>`、`car-clear`、`can-survey`、`wifi-list`、`wifi-del<TAB>ssid` など)。返事は live の `l` |
 
 **暗号化もペアリングもしていない** (m5camera-ble-wifi と同じ)。BLE の届く範囲にいる人は、値を読むことも Wi-Fi の接続先を書き換えることもでき、
 Wi-Fi のパスフレーズは登録の時に平文で飛ぶ。esp32-racebox-bridge は「起動後 60 秒だけ・暗号化あり」だったが、走行中にスマホからいつでも繋げることを優先して変えた
@@ -169,7 +169,7 @@ ESP-IDF v6.1。[mise](https://mise.jdx.dev) のタスクは、ESP-IDF と WiCAN 
 mise run fw:test       # ユニットテスト (RaceBox のパーサ、OBD のポーリング)
 mise run fw:flash      # ビルドして書き込む
 mise run fw:log        # シリアルコンソールを 10 秒
-mise run wifi:set      # Wi-Fi の SSID とパスワードを USB 経由で保存 (NVS。ソースにもイメージにも入らない)
+mise run wifi:set      # Wi-Fi の接続先を USB 経由で足す (NVS。ソースにもイメージにも入らない)。スマホのページからもできる
 mise run car:set mazda-nc   # 車種プロファイルを選ぶ (上の「車ごとの違い」)
 mise run ble:status    # PC から BLE で状態を読む (RaceBox / OBD / Wi-Fi)
 mise run web:publish   # スマホのページ (web/) を GitHub Pages に公開する
@@ -187,7 +187,9 @@ idf.py -p /dev/serial/by-id/usb-Espressif_USB_JTAG_serial_debug_unit_*-if00 flas
 
 - **最初の書き込みの前に純正ファームウェアを丸ごと退避する** (`esptool --port <port> read-flash 0 0x400000 wican.bin`。戻す時は `write-flash 0x0 wican.bin`)。純正とはパーティションの並びが違うので、初回は `idf.py erase-flash` してから書く
 - 書き込み後にダウンロードモードのまま戻らない時は `esptool --port <port> --before no-reset --after watchdog-reset read-mac`
-- Wi-Fi は AP + STA。STA が設定したネットワークに入り、AP にはルーターの無い場所でスマホや PC を直接繋げる (192.168.4.1)
+- Wi-Fi は AP + STA。AP にはルーターの無い場所でスマホや PC を直接繋げる (192.168.4.1)
+- **STA の接続先は 8 件まで覚える** (自宅とサーキットなど)。スキャンして、見つかった中でいちばん電波の強いものに繋ぐ。どれも見つからなければ
+  10 秒ごとに探し直す。SSID を隠しているネットワークは見つけられない。パスフレーズが違うネットワークがいちばん強いと、そこを試し続ける (その接続先を消す)
 
 ## WiCAN OBD のピン
 

@@ -3,13 +3,16 @@
 # requires-python = ">=3.9"
 # dependencies = ["pyserial"]
 # ///
-"""Save Wi-Fi credentials to the ESP32's NVS over USB serial.
+"""Add a Wi-Fi network to the ones the dongle remembers (up to 8), over USB serial.
 
 The password is read with getpass and only sent to the device, so it never
 ends up in the source tree or the firmware image.
 
     uv run tools/set-wifi.py [--port /dev/ttyACM0]
-    uv run tools/set-wifi.py --clear
+    uv run tools/set-wifi.py --clear          # forget all networks
+
+Listing and deleting single networks: the phone page, or the console commands
+wifi-list / wifi-del<TAB>ssid.
 """
 import argparse
 import getpass
@@ -22,7 +25,7 @@ import serial
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", default="/dev/ttyACM0")
-    ap.add_argument("--clear", action="store_true", help="erase the saved credentials")
+    ap.add_argument("--clear", action="store_true", help="forget all saved networks")
     args = ap.parse_args()
 
     if args.clear:
