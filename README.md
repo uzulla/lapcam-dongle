@@ -62,7 +62,7 @@ OBD ポートに車内の CAN がそのまま出ている車 (NC など) はプ�
 
 ```sh
 mise run car:list              # このファームウェアが知っているプロファイル
-mise run car:set -- mazda-nc   # プロファイルを選ぶ (mise run car:clear で OBD-II のポーリングに戻す)
+mise run car:set mazda-nc   # プロファイルを選ぶ (mise run car:clear で OBD-II のポーリングに戻す)
 mise run can:survey            # 3 秒聞いて、流れている CAN ID と頻度と最新のバイト列を出す (送信しない)
 ```
 
@@ -119,7 +119,7 @@ mise run fw:test       # ユニットテスト (RaceBox のパーサ、OBD の�
 mise run fw:flash      # ビルドして書き込む
 mise run fw:log        # シリアルコンソールを 10 秒
 mise run wifi:set      # Wi-Fi の SSID とパスワードを USB 経由で保存 (NVS。ソースにもイメージにも入らない)
-mise run car:set -- mazda-nc   # 車種プロファイルを選ぶ (上の「車ごとの違い」)
+mise run car:set mazda-nc   # 車種プロファイルを選ぶ (上の「車ごとの違い」)
 mise run ble:status    # 起動後 60 秒の間、BLE で状態を読む (RaceBox / OBD / Wi-Fi)
 mise run fw:ap         # 自前の AP (LAPCAMDG-XXXXXX) の SSID とパスワード。ビルドごとに変わる
 ```

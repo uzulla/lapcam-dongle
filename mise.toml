@@ -54,10 +54,11 @@ ssh $BUILD_HOST "cat ~/lapcam-dongle/build/esp-idf/main/ap_credentials.h"
 """
 
 [tasks."wifi:set"]
-description = "Save Wi-Fi SSID/password to the dongle over USB (prompts; needs uv on $BUILD_HOST)"
+# ESP-IDF's Python has pyserial, so the build host needs nothing else.
+description = "Save Wi-Fi SSID/password to the dongle over USB (prompts)"
 depends = ["fw:sync"]
 run = """
-ssh -t $BUILD_HOST "uv run ~/lapcam-dongle/tools/set-wifi.py --port $SERIAL_PORT"
+ssh -t $BUILD_HOST ". $IDF_EXPORT >/dev/null 2>&1; python ~/lapcam-dongle/tools/set-wifi.py --port $SERIAL_PORT"
 """
 
 [tasks."car:list"]
@@ -68,17 +69,19 @@ ssh $BUILD_HOST "python3 ~/lapcam-dongle/tools/serial-log.py $SERIAL_PORT 1.5 ca
 """
 
 [tasks."car:set"]
-description = "Use a car profile (listen only): mise run car:set -- mazda-nc"
+description = "Use a car profile (listen only): mise run car:set mazda-nc"
 depends = ["fw:sync"]
+usage = 'arg "<car>" help="profile name, see car:list"'
+# The console shares its lines with the log, so the answer is picked out of the line.
 run = """
-ssh $BUILD_HOST "python3 ~/lapcam-dongle/tools/serial-log.py $SERIAL_PORT 1.5 'car-set $1'" | grep -a -E '^(OK|ERR)'
+ssh $BUILD_HOST "python3 ~/lapcam-dongle/tools/serial-log.py $SERIAL_PORT 1.5 'car-set $usage_car'" | grep -a -o -E '(OK car|ERR ).*'
 """
 
 [tasks."car:clear"]
 description = "No car profile: OBD-II polling"
 depends = ["fw:sync"]
 run = """
-ssh $BUILD_HOST "python3 ~/lapcam-dongle/tools/serial-log.py $SERIAL_PORT 1.5 car-clear" | grep -a -E '^(OK|ERR)'
+ssh $BUILD_HOST "python3 ~/lapcam-dongle/tools/serial-log.py $SERIAL_PORT 1.5 car-clear" | grep -a -o -E '(OK car|ERR ).*'
 """
 
 [tasks."can:survey"]
