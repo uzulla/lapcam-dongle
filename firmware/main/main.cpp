@@ -59,6 +59,7 @@ static std::atomic<uint32_t> broadcastAddr{0};
 static uint32_t apBroadcastAddr = 0;
 static std::atomic<int> apClients{0};
 static std::atomic<uint32_t> udpErrors{0};
+static std::atomic<int64_t> raceboxDataUs{0};  // when RaceBox data last came in (for the LED)
 static std::atomic<bool> wifiConfigured{false};  // at least one network is saved
 static char wifiSsid[33];  // the network being joined or joined, "" while looking
 
@@ -84,8 +85,6 @@ void app::sendUdp(uint16_t port, const char* buf, size_t len) {
   if (apClients > 0 && apBroadcastAddr) sendUdpTo(apBroadcastAddr, port, buf, len);
 }
 
-// CONNECTED LED: someone can receive the datagrams (joined a network, or a station on our AP).
-static void updateWifiLed() { app::setLed(app::Led::Connected, broadcastAddr != 0 || apClients > 0); }
 
 // ---------------------------------------------------------------------------
 // Wi-Fi. Up to kMaxNets networks are remembered (NVS namespace "wifi", keys "n0".."n7", each
@@ -313,11 +312,9 @@ static void refreshApClients() {
 static void onWifiEvent(void*, esp_event_base_t base, int32_t id, void* data) {
   if (base == WIFI_EVENT && (id == WIFI_EVENT_AP_STACONNECTED || id == WIFI_EVENT_AP_STADISCONNECTED)) {
     refreshApClients();
-    updateWifiLed();
     ESP_LOGI(TAG, "AP: %d station(s) connected", apClients.load());
   } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
     broadcastAddr = 0;
-    updateWifiLed();
     if (wifiConfigured) scheduleWifiScan(1000);  // gone, or the password was wrong: look again
   } else if (base == WIFI_EVENT && id == WIFI_EVENT_SCAN_DONE) {
     onWifiScanDone();
@@ -325,7 +322,6 @@ static void onWifiEvent(void*, esp_event_base_t base, int32_t id, void* data) {
     const auto* ev = static_cast<ip_event_got_ip_t*>(data);
     const uint32_t bcast = ev->ip_info.ip.addr | ~ev->ip_info.netmask.addr;
     broadcastAddr = bcast;
-    updateWifiLed();
     onWifiConnected();
     ESP_LOGI(TAG, "Wi-Fi connected: " IPSTR ", broadcast " IPSTR " (RaceBox :%d, OBD :%d)",
              IP2STR(&ev->ip_info.ip), IP2STR(reinterpret_cast<const esp_ip4_addr_t*>(&bcast)),
@@ -870,6 +866,7 @@ static void handlePacket() {
   racebox::Data d;
   if (!racebox::decodeData(parser.payload(), parser.payloadLen(), d)) return;
   dataPackets++;
+  raceboxDataUs = esp_timer_get_time();
 
   // toJson() returns 0 rather than produce a datagram over the size cap.
   static char json[racebox::kMaxUdpPayload + 1];
@@ -1059,14 +1056,30 @@ static void initConsole() {
 }
 
 // ---------------------------------------------------------------------------
-// LEDs (WiCAN OBD: power is active high, the other two active low)
+// LEDs (WiCAN OBD: power is active high, the other two active low). What they say:
+//   PWR        blinking: powered            steady: the car's values are being read (CAN works)
+//   CONNECTED  off: no Wi-Fi   blinking: on a Wi-Fi network   steady: a lapcam camera is there too
+//   ACTIVE     steady: data is coming from the RaceBox
 
 static constexpr gpio_num_t kLedPower = GPIO_NUM_7;
 static constexpr gpio_num_t kLedConnected = GPIO_NUM_8;
 static constexpr gpio_num_t kLedActive = GPIO_NUM_9;
+// A camera sends a beacon every 5 s; a few may be lost. RaceBox data comes 25 times a second.
+static constexpr int64_t kLapcamGoneUs = 20 * 1000000LL;
+static constexpr int64_t kRaceboxGoneUs = 1000000LL;
 
-void app::setLed(Led led, bool on) {
-  gpio_set_level(led == Led::Connected ? kLedConnected : kLedActive, on ? 0 : 1);
+static void updateLeds(void*) {
+  static uint32_t tick = 0;
+  const bool blink = (tick++ / 5) % 2 == 0;  // 100 ms ticks: half a second on, half off
+  const int64_t now = esp_timer_get_time();
+  const bool can = app::obdStatus().state == app::ObdState::Running;
+  const bool wifi = broadcastAddr != 0;
+  const int64_t cam = app::lapcamSeenUs(), rb = raceboxDataUs;
+  const bool lapcam = wifi && cam != 0 && now - cam < kLapcamGoneUs;
+  const bool racebox = rb != 0 && now - rb < kRaceboxGoneUs;
+  gpio_set_level(kLedPower, can || blink ? 1 : 0);
+  gpio_set_level(kLedConnected, lapcam || (wifi && blink) ? 0 : 1);
+  gpio_set_level(kLedActive, racebox ? 0 : 1);
 }
 
 static void initLeds() {
@@ -1076,6 +1089,10 @@ static void initLeds() {
     gpio_set_direction(pin, GPIO_MODE_OUTPUT);
   }
   gpio_set_level(kLedPower, 1);
+  static esp_timer_handle_t timer;
+  const esp_timer_create_args_t args = {.callback = updateLeds, .name = "leds"};
+  ESP_ERROR_CHECK(esp_timer_create(&args, &timer));
+  ESP_ERROR_CHECK(esp_timer_start_periodic(timer, 100000));
 }
 
 // ---------------------------------------------------------------------------

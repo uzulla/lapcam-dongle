@@ -243,6 +243,16 @@ idf.py -p /dev/serial/by-id/usb-Espressif_USB_JTAG_serial_debug_unit_*-if00 flas
   - 新しく登録したものは一覧の最後に入る。順番はスマホのページの「↑」か `wifi-up<TAB>ssid` で変える
   - SSID を隠しているネットワークは見つけられない
 
+## LED
+
+| LED | 消灯 | 点滅 (1 秒周期) | 点灯 |
+|---|---|---|---|
+| 電源 (PWR) | 電源が入っていない | 電源が入っている | 車の値が取れている (CAN の通信ができている) |
+| CONNECTED | Wi-Fi に繋がっていない | Wi-Fi に繋がった | lapcam も見つかっている (20 秒以内に beacon が届いた) |
+| ACTIVE | RaceBox のデータが来ていない | — | RaceBox のデータが来ている (1 秒以内) |
+
+3 つとも点灯していれば、車・lapcam・RaceBox が揃っている。
+
 ## WiCAN OBD のピン
 
 MeatPi の [wican-fw](https://github.com/meatpiHQ/wican-fw) の `hw_config.h` から。
@@ -253,5 +263,5 @@ MeatPi の [wican-fw](https://github.com/meatpiHQ/wican-fw) の `hw_config.h` �
 | CAN トランシーバのスタンバイ (low で動作) | 6 |
 | 電源電圧 (ADC1 ch4、116/16 倍) | 4 |
 | LED: 電源 (high で点灯) | 7 |
-| LED: CONNECTED (low で点灯。Wi-Fi で送り先がある) | 8 |
-| LED: ACTIVE (low で点灯。車の値が取れている) | 9 |
+| LED: CONNECTED (low で点灯) | 8 |
+| LED: ACTIVE (low で点灯) | 9 |

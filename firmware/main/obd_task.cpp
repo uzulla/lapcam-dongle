@@ -79,7 +79,6 @@ const char* app::obdStateName(ObdState s) {
 
 static void setState(app::ObdState s) {
   if (state.exchange(s) != s) ESP_LOGI(TAG, "%s", app::obdStateName(s));
-  app::setLed(app::Led::Active, s == app::ObdState::Running);
 }
 
 static uint32_t nowMs() { return static_cast<uint32_t>(esp_timer_get_time() / 1000); }

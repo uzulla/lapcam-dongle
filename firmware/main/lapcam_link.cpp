@@ -244,6 +244,9 @@ static void takeShot(const char* ip) {
 
 // ---------------------------------------------------------------------------
 
+static std::atomic<int64_t> lastBeaconUs{0};
+int64_t app::lapcamSeenUs() { return lastBeaconUs; }
+
 static void linkTask(void*) {
   int sock = -1;
   static char buf[1024];
@@ -274,6 +277,7 @@ static void linkTask(void*) {
         if (pending.active && strstr(buf, pending.id)) pending.active = false;
         xSemaphoreGive(lock);
       }
+      if (beacon) lastBeaconUs = esp_timer_get_time();
       if (beacon || result) app::bleLive('c', buf, n);
     }
     // (Re)send the pending command; the camera does not run the same id twice.

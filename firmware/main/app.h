@@ -17,8 +17,8 @@ bool bleLive(char kind, const char* buf, size_t len);
 // printf-style line to the serial console and to the phone page.
 void reply(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 
-enum class Led { Connected, Active };
-void setLed(Led led, bool on);
+// When a lapcam camera's beacon was last received (esp_timer time, µs); 0 = never. For the LED.
+int64_t lapcamSeenUs();
 
 enum class ObdState : uint8_t {
   Listening,     // nothing useful seen yet (with a car profile), or checking the bus before sending
