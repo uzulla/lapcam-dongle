@@ -127,6 +127,17 @@ USED  0.06L  0.068L/min  AVG   7.1km/L
 - 使える値は 5006 番の JSON のメンバーそのまま (`.obd.rpm`、`.obd.pedal_pct`、`.obd.inj_ms`、`.obd.fuel_lph` など)。届いていない値は空になる
 - 車が無くても試せる: `python3 tools/fake-obd.py <lapcam のアドレス> 30` が作り物の値を送る
 
+## lapcam を見つける・操作する
+
+dongle は lapcam の [beacon](https://github.com/uzulla/lapcam/blob/main/docs/beacon.md) を使う。lapcam 側に設定は要らない (パスワードも要らない)。
+
+- **見つける**: lapcam が数秒ごとに LAN へ流す知らせ (UDP 47474 のブロードキャスト) を dongle が受け、そのままスマホのページに渡す (BLE の live、種類 `c`)。
+  dongle と lapcam が同じ Wi-Fi に居ればよく、IP を入れる必要は無い
+- **映像の反転**: ページのボタンで `cam-image <IP> <vflip|hflip>=<true|false|toggle>` を dongle に送ると、dongle が lapcam の指令
+  (UDP 47475) として送り、返事をページに渡す。返事が無ければ 0.7 秒おきに 3 回まで送り直す (同じ指令が 2 度効くことは無い)
+- 反転は**その場だけ**の変更。カメラ (prudynt) を再起動すると SD カードの設定に戻る。残したい時は lapcam の画面で変える
+- dongle が送るのはこの 1 種類の指令だけ
+
 ## スマホのページ (Web Bluetooth)
 
 `web/index.html` 1 枚。作りは [m5camera-ble-wifi](https://github.com/uzulla/m5camera-ble-wifi) のページと同じ。
@@ -135,6 +146,7 @@ USED  0.06L  0.068L/min  AVG   7.1km/L
 - **車**: 回転数・車速と、アクセル・スロットル・噴射パルス幅・燃料流量のバー、届いているその他の値すべて (1 秒に 5 回)。バーの右端は噴射パルス幅が 20 ms、燃料流量が 50 L/h
 - **RaceBox**: 測位、速度、位置、G、ジャイロ (1 秒に 2 回)
 - **車種**: プロファイルの選択、流れている CAN の調査 (`can-survey` の結果を表で)
+- **lapcam (カメラ)**: 同じ Wi-Fi に居る lapcam の一覧 (名前、IP、配信の状態、電波) と、映像の上下・左右の反転
 - **Wi-Fi**: 接続先の登録・削除・優先順位の並べ替え (8 件まで)、どれに繋がっているか
 
 | 端末 | ブラウザ | |

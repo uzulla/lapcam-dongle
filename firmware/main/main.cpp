@@ -950,6 +950,7 @@ static void dataTask(void*) {
 //   car-set <name>                       use a car profile: only listen to the car's own frames
 //   car-clear                            no profile: OBD-II polling
 //   fuel-reset                           start the fuel used / distance totals from zero
+//   cam-image <ip> <vflip|hflip>=<true|false|toggle>   flip the picture of a lapcam camera
 //   can-survey                           list the CAN ids on the bus (listens for 3 s)
 
 static void handleCommand(char* line) {
@@ -1004,6 +1005,12 @@ static void handleCommand(char* line) {
       app::reply("ERR %s", err);
     } else {
       app::reply("OK car %s", name[0] ? name : "(none)");
+    }
+  } else if (strncmp(line, "cam-image ", 10) == 0) {
+    if (const char* err = app::camImage(line + 10)) {
+      app::reply("ERR %s", err);
+    } else {
+      app::reply("OK sent to the camera");
     }
   } else if (strcmp(line, "fuel-reset") == 0) {
     app::fuelReset();
@@ -1082,6 +1089,7 @@ extern "C" void app_main() {
   initWifi();
   initBle();
   app::obdStart();
+  app::lapcamStart();
 
   xTaskCreate(dataTask, "data", 6144, nullptr, 10, nullptr);
   xTaskCreate(consoleTask, "console", 4096, nullptr, 2, nullptr);

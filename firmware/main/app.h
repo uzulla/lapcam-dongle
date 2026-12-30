@@ -48,6 +48,10 @@ void carList();
 void canSurvey();
 // Starts the fuel and distance totals from zero.
 void fuelReset();
+// lapcam cameras on the network (lapcam_link.cpp): passes their beacons on to the phone, and
+// sends one a picture-flip command ("<ip> <vflip|hflip>=<true|false|toggle>").
+void lapcamStart();
+const char* camImage(const char* args);
 
 void obdStart();
 ObdStatus obdStatus();

@@ -99,6 +99,13 @@
 </section>
 
 <section>
+  <h2>lapcam（カメラ）</h2>
+  <p class="muted" style="margin:0 0 8px;font-size:14px">dongle と同じ Wi-Fi に居る lapcam が、数秒ごとに出す知らせを拾って並べます。反転はその場だけの変更で、カメラを再起動すると SD カードの設定に戻ります。</p>
+  <ul class="nets" id="cams"><li class="muted">まだ見つかっていません</li></ul>
+  <span id="cam_msg" class="muted"></span>
+</section>
+
+<section>
   <h2>車種</h2>
   <p class="muted" style="margin:0 0 8px;font-size:14px">車種を選ぶと、車が自分で流している CAN フレームを聞いて値を取ります（車が流していない値だけ、少数を問い合わせます）。選ばなければ全部を OBD-II の問い合わせで取ります。</p>
   <div class="row">
@@ -218,6 +225,47 @@ function onLive(v) {
   onMessage(kind, dec.decode(total));
 }
 
+// lapcam cameras: beacons (kept by host name, dropped after 30 s of silence) and command results.
+const cams = new Map();
+const STREAM = { stopped: '配信なし', idle: '配信待ち', connecting: '配信の接続中', streaming: '配信中' };
+
+function onCamera(j) {
+  if (j.type === 'lapcam-beacon' && j.host) {
+    cams.set(j.host, { ...(cams.get(j.host) || {}), ...j, at: Date.now() });
+    showCams();
+  } else if (j.type === 'lapcam-command-result') {
+    const cam = cams.get(j.host);
+    if (j.ok && j.result && j.result.image && cam) { cam.image = { ...(cam.image || {}), ...j.result.image }; showCams(); }
+    $('cam_msg').textContent = j.ok ? '' : `${j.host || 'カメラ'}: ${j.error || '失敗しました'}`;
+    log(`lapcam ${j.host || ''}: ${j.ok ? JSON.stringify(j.result) : 'エラー ' + j.error}`);
+  }
+}
+
+function showCams() {
+  const ul = $('cams');
+  ul.innerHTML = '';
+  for (const [host, c] of cams) if (Date.now() - c.at > 30000) cams.delete(host);
+  if (!cams.size) { ul.innerHTML = '<li class="muted">まだ見つかっていません</li>'; return; }
+  for (const c of [...cams.values()].sort((a, b) => a.host.localeCompare(b.host))) {
+    const li = document.createElement('li');
+    const stream = c.stream ? STREAM[c.stream.state] || c.stream.state : '';
+    const flip = k => c.image && k in c.image ? (c.image[k] ? '：反転中' : '：そのまま') : '';
+    li.innerHTML = `<span><b>${esc(c.host)}</b> <span class="muted">${esc(c.ip || '')}　${esc(stream)}${c.rssi_dbm != null ? '　' + c.rssi_dbm + ' dBm' : ''}${c.lapcam ? '　' + esc(c.lapcam) : ''}</span></span><span class="row"></span>`;
+    for (const [key, label] of [['vflip', '上下反転'], ['hflip', '左右反転']]) {
+      const b = document.createElement('button');
+      b.textContent = label + flip(key);
+      b.onclick = async () => {
+        $('cam_msg').textContent = '';
+        try { await command(`cam-image ${c.ip} ${key}=toggle`); }
+        catch (e) { $('cam_msg').textContent = `失敗: ${e.message}`; }
+      };
+      li.lastChild.appendChild(b);
+    }
+    ul.appendChild(li);
+  }
+}
+setInterval(() => { if (cams.size) showCams(); }, 5000);
+
 function onMessage(kind, text) {
   if (kind === 'l') return onLine(text);
   let j;
@@ -225,6 +273,7 @@ function onMessage(kind, text) {
   if (kind === 'o') showCar(j);
   else if (kind === 'r') showRacebox(j);
   else if (kind === 's') showStatus(j);
+  else if (kind === 'c') onCamera(j);
 }
 
 // ---- 状態 ----
@@ -462,6 +511,12 @@ function demoCommand(line) {
     say('OK wifi raised', 30);
   }
   else if (line.startsWith('wifi-del\t')) { demoNets = demoNets.filter(n => n.ssid !== line.slice(9)); say('OK wifi deleted', 30); }
+  else if (line.startsWith('cam-image ')) {
+    const key = line.includes('vflip') ? 'vflip' : 'hflip';
+    demoFlip[key] = !demoFlip[key];
+    say('OK sent to the camera', 20);
+    setTimeout(() => onMessage('c', JSON.stringify({ type: 'lapcam-command-result', v: 1, id: 'demo', host: 'lapcam-f7d5', cmd: 'image', ok: true, result: { image: { [key]: demoFlip[key] } } })), 200);
+  }
   else if (line === 'fuel-reset') { demoFuelT0 = demoT; say('OK fuel reset', 30); }
   else if (line === 'can-survey') {
     say('OK survey started', 50);
@@ -473,11 +528,14 @@ function demoCommand(line) {
   return Promise.resolve();
 }
 let demoCar = 'mazda-nc', demoFuelT0 = 0, demoT = 0;
+const demoFlip = { vflip: false, hflip: false };
 let demoNets = [{ ssid: 'HomeAP', open: false }, { ssid: 'lapcam-pit', open: false }, { ssid: 'TrackGuest', open: true }];
 if (demo) {
   setConnected(true);
   command('car-list');
   command('wifi-list');
+  const demoBeacon = () => onMessage('c', JSON.stringify({ type: 'lapcam-beacon', v: 1, seq: 1, host: 'lapcam-f7d5', iface: 'wlan0', ip: '192.168.11.112', lapcam: 'v3.0.0', uptime_s: 943, stream: { state: 'streaming', elapsed_s: 866 }, rssi_dbm: -41, mem_free_mb: 57, load1: '2.08' }));
+  demoBeacon(); setInterval(demoBeacon, 5000);
   const t0 = performance.now();
   let seq = 0;
   setInterval(() => {
