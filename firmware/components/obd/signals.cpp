@@ -9,20 +9,14 @@ namespace obd {
 // Mazda MX-5 / Roadster NC (2005-2015), HS-CAN on the OBD-II connector, 500 kbit/s.
 // From the community database for RaceChrono:
 //   https://github.com/timurrrr/RaceChronoDiyBleDevice/blob/master/can_db/mazda_mx5_nc.md
-// 0x081 and 0x085 come from the DSC unit (cars with DSC only). Not every scale there is certain:
-// pedal_pct (the source gives both "/2" and "*2"; /2 matches its "0.5 % steps"), brake_pct
-// (0.2 % per count above the resting 102) and steer_raw (unit unknown) need checking on the car.
+// Only what lapcam uses. The same source also has the throttle valve (0x215), brake pressure
+// (0x085), steering angle (0x081) and wheel speeds (0x4B0); the brake and steering frames exist
+// only on cars with DSC. pedal_pct needs checking on the car: the source gives both "/2" and
+// "*2" (/2 matches its "0.5 % steps").
 static const Signal kMazdaNc[] = {
     {"rpm", 0x201, 0, 2, false, 1, 4, 0, 0},
     {"speed_kmh", 0x201, 4, 2, false, 1, 100, -100000, 1},
     {"pedal_pct", 0x201, 6, 1, false, 1, 2, 0, 1},
-    {"throttle_pct", 0x215, 6, 1, false, 100, 255, 0, 1},
-    {"brake_pct", 0x085, 0, 2, false, 1, 5, -20400, 1, true, 0, 100000},
-    {"steer_raw", 0x081, 2, 2, true, 1, 1, 0, 0},
-    {"wheel_fl_kmh", 0x4B0, 0, 2, false, 1, 100, -100000, 1},
-    {"wheel_fr_kmh", 0x4B0, 2, 2, false, 1, 100, -100000, 1},
-    {"wheel_rl_kmh", 0x4B0, 4, 2, false, 1, 100, -100000, 1},
-    {"wheel_rr_kmh", 0x4B0, 6, 2, false, 1, 100, -100000, 1},
     {"load_pct", 0x240, 0, 1, false, 100, 255, 0, 1},
     {"coolant_c", 0x240, 1, 1, false, 1, 1, -40000, 0},
     {"intake_c", 0x240, 4, 1, false, 1, 1, -40000, 0},

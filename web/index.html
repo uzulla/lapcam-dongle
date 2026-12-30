@@ -77,7 +77,6 @@
     <div class="bars">
       <b>アクセル</b><i><u id="b_pedal_pct"></u></i><span id="v_pedal_pct">—</span>
       <b>スロットル</b><i><u id="b_throttle_pct"></u></i><span id="v_throttle_pct">—</span>
-      <b>ブレーキ</b><i><u id="b_brake_pct"></u></i><span id="v_brake_pct">—</span>
     </div>
     <div class="kv num" id="car_kv"></div>
   </div>
@@ -254,14 +253,13 @@ function showStatus(s) {
 // ---- 車 ----
 // 大きく出すものとバーで出すもの以外は、届いたメンバーをそのまま一覧にする（車種や取り方で増減する）
 const CAR_LABELS = {
-  steer_raw: ['舵角（生の値）', ''], wheel_fl_kmh: ['車輪 前左', 'km/h'], wheel_fr_kmh: ['車輪 前右', 'km/h'],
-  wheel_rl_kmh: ['車輪 後左', 'km/h'], wheel_rr_kmh: ['車輪 後右', 'km/h'], load_pct: ['エンジン負荷', '%'],
+  load_pct: ['エンジン負荷', '%'],
   coolant_c: ['水温', '°C'], intake_c: ['吸気温', '°C'], oil_c: ['油温', '°C'], map_kpa: ['吸気圧', 'kPa'],
   maf_gps: ['吸入空気量', 'g/s'], timing_deg: ['点火時期', '°'], fuel_pct: ['燃料', '%'], baro_kpa: ['大気圧', 'kPa'],
   ecu_v: ['ECU 電圧', 'V'], ambient_c: ['外気温', '°C'], batt_v: ['電源電圧', 'V'],
   inj_ms: ['噴射パルス幅', 'ms'], fuel_lph: ['燃料流量（計算）', 'L/h'], lambda: ['空燃比 λ', ''],
 };
-const CAR_BIG = ['rpm', 'speed_kmh'], CAR_BARS = ['pedal_pct', 'throttle_pct', 'brake_pct'];
+const CAR_BIG = ['rpm', 'speed_kmh'], CAR_BARS = ['pedal_pct', 'throttle_pct'];
 const CAR_META = ['type', 'seq', 'proto', 'car', 'ecu'];
 let carCount = 0, carRateAt = 0, carRate = 0;
 
@@ -408,12 +406,10 @@ if (demo) {
   let seq = 0;
   setInterval(() => {
     const t = (performance.now() - t0) / 1000, w = 0.5 + 0.5 * Math.sin(t / 2);
-    const speed = 40 + 90 * w, brake = Math.max(0, -Math.cos(t / 2)) * 80;
+    const speed = 40 + 90 * w;
     const j = demoCar
       ? { type: 'obd', seq: seq++, proto: 'can11/500', car: demoCar, rpm: Math.round(2000 + 4500 * w), speed_kmh: +speed.toFixed(1),
-          pedal_pct: +(Math.max(0, Math.cos(t / 2)) * 100).toFixed(1), throttle_pct: +(10 + Math.max(0, Math.cos(t / 2)) * 80).toFixed(1),
-          brake_pct: +brake.toFixed(1), steer_raw: Math.round(300 * Math.sin(t / 3)), wheel_fl_kmh: +speed.toFixed(1), wheel_fr_kmh: +(speed + 0.4).toFixed(1),
-          wheel_rl_kmh: +(speed - 0.2).toFixed(1), wheel_rr_kmh: +speed.toFixed(1), load_pct: 50.2, coolant_c: 90, intake_c: 25,
+          pedal_pct: +(Math.max(0, Math.cos(t / 2)) * 100).toFixed(1), load_pct: 50.2, coolant_c: 90, intake_c: 25,
           inj_ms: +(2 + 6 * w).toFixed(2), maf_gps: +(5 + 60 * w).toFixed(2), lambda: 0.998, fuel_lph: +((5 + 60 * w) / 14.7 * 3600 / 745).toFixed(2), batt_v: 14.1 }
       : { type: 'obd', seq: seq++, proto: 'can11/500', ecu: '7E8', rpm: Math.round(2000 + 4500 * w), throttle_pct: +(10 + 80 * w).toFixed(1),
           speed_kmh: Math.round(speed), load_pct: 50.2, coolant_c: 90, intake_c: 25, ecu_v: 13.85, batt_v: 14.1 };

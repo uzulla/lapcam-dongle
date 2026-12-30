@@ -12,7 +12,7 @@ RaceBox Mini --BLE--------┘
 | 送るもの | ポート | 中身 |
 |---|---|---|
 | RaceBox | 5005 | `type: "racebox"` (GPS・速度・G・ジャイロ、最大 25 件/秒) と `type: "status"` (1 秒ごと)。[esp32-racebox-bridge](https://github.com/uzulla/esp32-racebox-bridge) と同じ形式なので、lapcam 側は今の設定のまま受けられる |
-| 車 | 5006 | `type: "obd"` (回転数・アクセル開度・ブレーキなど)。取り方は車ごとに 2 通り ([車ごとの違い](#車ごとの違い)) |
+| 車 | 5006 | `type: "obd"` (回転数・アクセル開度・燃料噴射量など)。取り方は車ごとに 2 通り ([車ごとの違い](#車ごとの違い)) |
 
 **スマホで様子を見られる**: Android の Chrome か iPhone の Bluefy で https://uzulla.github.io/lapcam-dongle/ を開くと、
 BLE で繋いで、取れている値 (車・RaceBox)・状態の表示、車種の選択、Wi-Fi の登録ができる ([スマホのページ](#スマホのページ-web-bluetooth))。
@@ -38,7 +38,7 @@ RaceBox / Wi-Fi / BLE 設定の部分は esp32-racebox-bridge から持ってき
 | 取り方 | 車が自分で流している CAN フレームを聞いて切り出す | ECU に 1 つずつ問い合わせる (サービス 01) |
 | 送信 | 基本はしない。車が流していない値がプロファイルにある時だけ、その分を問い合わせる (下記) | 問い合わせを送る |
 | 速さ | 車が流す速さ (NC は主な値が毎秒 100 回)。25 件/秒で送る | ECU の応答の速さで決まる (1 周で数個) |
-| 取れる値 | その車が流しているもの (ブレーキ、舵角、各輪の車速なども) と、メーカー独自の問い合わせで取れるもの | 標準の PID だけ |
+| 取れる値 | その車が流しているものと、メーカー独自の問い合わせで取れるもの | 標準の PID だけ |
 | 車ごとの用意 | フレームの定義 (プロファイル) が要る | 要らない (ECU が持つ PID を尋ねて自動で合わせる) |
 
 OBD ポートに車内の CAN がそのまま出ている車 (NC など) はプロファイルが向く。ゲートウェイがあって何も流れてこない車は
@@ -48,19 +48,18 @@ OBD ポートに車内の CAN がそのまま出ている車 (NC など) はプ�
 
 | 名前 | 車 | 値 |
 |---|---|---|
-| `mazda-nc` | マツダ ロードスター / MX-5 NC (2005-2015) | 流れているもの: `rpm` `speed_kmh` `pedal_pct` `throttle_pct` `brake_pct` `steer_raw` `wheel_fl_kmh` `wheel_fr_kmh` `wheel_rl_kmh` `wheel_rr_kmh` `load_pct` `coolant_c` `intake_c`。問い合わせるもの: `inj_ms` `maf_gps` `lambda` (と、計算で出す `fuel_lph`) |
+| `mazda-nc` | マツダ ロードスター / MX-5 NC (2005-2015) | 流れているもの: `rpm` `speed_kmh` `pedal_pct` `load_pct` `coolant_c` `intake_c`。問い合わせるもの: `inj_ms` `maf_gps` `lambda` (と、計算で出す `fuel_lph`) |
 
 ```json
 {"type":"obd","seq":3,"proto":"can11/500","car":"mazda-nc","rpm":3250,"speed_kmh":123.4,"pedal_pct":45.5,
- "brake_pct":50.0,"steer_raw":-200,"wheel_fl_kmh":123.1,"wheel_fr_kmh":123.6,"wheel_rl_kmh":123.4,"wheel_rr_kmh":123.4,
  "load_pct":50.2,"coolant_c":90,"intake_c":25,"inj_ms":4.00,"maf_gps":20.00,"lambda":1.000,"fuel_lph":6.57,"batt_v":14.1}
 ```
 
 - 0.5 秒以上流れてこない値は外す (問い合わせる値は 1.5 秒)。何も流れてこなくなる (イグニッション OFF) とデータグラムが止まる
 - NC の定義は RaceChrono 用のコミュニティの資料
   ([mazda_mx5_nc.md](https://github.com/timurrrr/RaceChronoDiyBleDevice/blob/master/can_db/mazda_mx5_nc.md)) から。
-  **実車で未確認**。特に `pedal_pct` (資料の式が 2 通りある)、`brake_pct` (踏んでいない時の値 102 からの換算)、
-  `steer_raw` (単位が不明。右が正) は合わせ直しが要る見込み。`brake_pct` と `steer_raw` は DSC 付きの車だけ
+  **実車で未確認**。特に `pedal_pct` は資料の式が 2 通りあり、合わせ直しが要る見込み。同じ資料にはスロットルバルブ (`0x215`)、
+  ブレーキ (`0x085`)、舵角 (`0x081`)、各輪の車速 (`0x4B0`) もあるが、使わないので入れていない (ブレーキと舵角は DSC 付きの車にしか流れない)
 - **燃料 (NC)**: 噴射量は車が流していないので、エンジンの ECU (`7E0`) に問い合わせる。**ここだけは dongle が送信する**
   | メンバー | 問い合わせ | 間隔 | |
   |---|---|---|---|
@@ -91,7 +90,7 @@ mise run can:survey            # 3 秒聞いて、流れている CAN ID と頻�
 `web/index.html` 1 枚。作りは [m5camera-ble-wifi](https://github.com/uzulla/m5camera-ble-wifi) のページと同じ。
 
 - **状態**: RaceBox との接続、車の値が取れているか、Wi-Fi と IP、電源電圧
-- **車**: 回転数・車速・アクセル・スロットル・ブレーキと、届いているその他の値すべて (1 秒に 5 回)
+- **車**: 回転数・車速・アクセル・スロットルと、届いているその他の値すべて (1 秒に 5 回)
 - **RaceBox**: 測位、速度、位置、G、ジャイロ (1 秒に 2 回)
 - **車種**: プロファイルの選択、流れている CAN の調査 (`can-survey` の結果を表で)
 - **Wi-Fi**: 接続先の登録

@@ -320,43 +320,26 @@ static void test_profile_mazda_nc() {
   const obd::Profile* p = obd::findProfile("mazda-nc");
   TEST_ASSERT_NOT_NULL(p);
   TEST_ASSERT_NULL(obd::findProfile("no-such-car"));
-  TEST_ASSERT_TRUE(p->count <= obd::Decoder::kMaxSignals);
   TEST_ASSERT_TRUE(obd::profileWants(*p, 0x201));
-  TEST_ASSERT_TRUE(obd::profileWants(*p, 0x4B0));
+  TEST_ASSERT_TRUE(obd::profileWants(*p, 0x240));
   TEST_ASSERT_FALSE(obd::profileWants(*p, 0x200));
+  // Left out on purpose: throttle valve, brake, steering, wheel speeds.
+  for (const uint32_t id : {0x215u, 0x085u, 0x081u, 0x4B0u}) TEST_ASSERT_FALSE(obd::profileWants(*p, id));
 
   obd::Decoder d(*p);
   uint32_t now = 1000;
   TEST_ASSERT_FALSE(d.fresh(now));
-  // 3250 rpm, 123.4 km/h, pedal 45.5 %
-  d.onFrame(frame(0x201, false, {0x32, 0xC8, 0x00, 0x00, 0x57, 0x44, 0x5B, 0xFF}), now);
-  // Brake: at rest (102), just after releasing (99: clamped to 0), pressed, beyond the scale.
-  d.onFrame(frame(0x085, false, {0x00, 0x63}), now);
-  int64_t v;
-  TEST_ASSERT_TRUE(d.valueMilli("brake_pct", now, v));
-  TEST_ASSERT_EQUAL(0, v);
-  d.onFrame(frame(0x085, false, {0x01, 0x60}), now);  // 352 -> 50 %
-  TEST_ASSERT_TRUE(d.valueMilli("brake_pct", now, v));
-  TEST_ASSERT_EQUAL(50000, v);
-  d.onFrame(frame(0x085, false, {0x03, 0xE8}), now);
-  TEST_ASSERT_TRUE(d.valueMilli("brake_pct", now, v));
-  TEST_ASSERT_EQUAL(100000, v);
-  d.onFrame(frame(0x085, false, {0x01, 0x60}), now);
-  // Steering: signed, left is negative.
-  d.onFrame(frame(0x081, false, {0x00, 0xEF, 0xFF, 0x38}), now);
-  TEST_ASSERT_TRUE(d.valueMilli("steer_raw", now, v));
-  TEST_ASSERT_EQUAL(-200000, v);
-  // Wheels: 0, 50.0, 100.0, 123.4 km/h.
-  d.onFrame(frame(0x4B0, false, {0x27, 0x10, 0x3A, 0x98, 0x4E, 0x20, 0x57, 0x44}), now);
-  // A frame of another car's layout (extended id) and a frame too short for its signals change nothing.
-  d.onFrame(frame(0x201, true, {0, 0, 0, 0, 0, 0, 0, 0}), now);
-  CanFrame shortFrame = frame(0x201, false, {0x00, 0x00, 0x00});
+  // A frame with an extended id, and one too short for all of its values.
+  d.onFrame(frame(0x201, true, {0x32, 0xC8, 0, 0, 0x57, 0x44, 0x5B, 0xFF}), now);
+  TEST_ASSERT_FALSE(d.fresh(now));
+  CanFrame shortFrame = frame(0x201, false, {0x0F, 0xA0, 0x00});
   shortFrame.len = 3;
   d.onFrame(shortFrame, now);
-  TEST_ASSERT_TRUE(d.valueMilli("rpm", now, v));
-  TEST_ASSERT_EQUAL(0, v);  // the two bytes that are there are used
-  TEST_ASSERT_TRUE(d.valueMilli("speed_kmh", now, v));
-  TEST_ASSERT_EQUAL(123400, v);
+  int64_t v;
+  TEST_ASSERT_TRUE(d.valueMilli("rpm", now, v));  // the two bytes that are there are used
+  TEST_ASSERT_EQUAL(1000000, v);
+  TEST_ASSERT_FALSE(d.valueMilli("speed_kmh", now, v));
+  // 3250 rpm, 123.4 km/h, pedal 45.5 %
   d.onFrame(frame(0x201, false, {0x32, 0xC8, 0x00, 0x00, 0x57, 0x44, 0x5B, 0xFF}), now);
 
   char json[768];
@@ -364,11 +347,14 @@ static void test_profile_mazda_nc() {
   TEST_ASSERT_EQUAL(strlen(json), n);
   TEST_ASSERT_EQUAL_STRING(
       "{\"type\":\"obd\",\"seq\":3,\"proto\":\"can11/500\",\"car\":\"mazda-nc\",\"rpm\":3250,"
-      "\"speed_kmh\":123.4,\"pedal_pct\":45.5,\"brake_pct\":50.0,\"steer_raw\":-200,"
-      "\"wheel_fl_kmh\":0.0,\"wheel_fr_kmh\":50.0,\"wheel_rl_kmh\":100.0,\"wheel_rr_kmh\":123.4,"
-      "\"batt_v\":14.1}",
+      "\"speed_kmh\":123.4,\"pedal_pct\":45.5,\"batt_v\":14.1}",
       json);
   TEST_ASSERT_EQUAL(0, d.toJson(now, 3, 14100, json, n));
+
+  // Standing still is 0 km/h (the raw value has a 100 km/h offset).
+  d.onFrame(frame(0x201, false, {0x0B, 0xB8, 0x00, 0x00, 0x27, 0x10, 0x00, 0xFF}), now);
+  TEST_ASSERT_TRUE(d.valueMilli("speed_kmh", now, v));
+  TEST_ASSERT_EQUAL(0, v);
 
   // Values that stop coming drop out one by one; then nothing is fresh.
   now += obd::Decoder::kStaleMs - 100;
@@ -383,6 +369,37 @@ static void test_profile_mazda_nc() {
       json);
   now += obd::Decoder::kStaleMs;
   TEST_ASSERT_FALSE(d.fresh(now));
+}
+
+// What a profile table can express beyond what the NC uses: signed values, a range to keep a
+// value in, several values in one frame.
+static void test_signal_kinds() {
+  static const obd::Signal kSignals[] = {
+      {"pct", 0x100, 0, 2, false, 1, 5, -20400, 1, true, 0, 100000},  // 0.2 per count above 102, kept in 0-100
+      {"angle", 0x101, 2, 2, true, 1, 10, 0, 1},
+      {"temp", 0x101, 0, 1, true, 1, 1, 0, 0},
+      {"a", 0x102, 0, 2, false, 1, 100, -100000, 1},
+      {"b", 0x102, 6, 2, false, 1, 100, -100000, 1},
+  };
+  const obd::Profile p = {"test", "Test", 250000, kSignals, 5};
+  obd::Decoder d(p);
+  int64_t v;
+  for (const auto& [raw, want] : std::vector<std::pair<uint16_t, int>>{{99, 0}, {102, 0}, {352, 50000}, {1000, 100000}}) {
+    d.onFrame(frame(0x100, false, {static_cast<uint8_t>(raw >> 8), static_cast<uint8_t>(raw)}), 0);
+    TEST_ASSERT_TRUE(d.valueMilli("pct", 0, v));
+    TEST_ASSERT_EQUAL(want, v);
+  }
+  d.onFrame(frame(0x101, false, {0xF6, 0x00, 0xFF, 0x38}), 0);  // -10, -200 / 10
+  d.onFrame(frame(0x102, false, {0x27, 0x10, 0, 0, 0, 0, 0x57, 0x44}), 0);
+  char json[256];
+  TEST_ASSERT_GREATER_THAN(0, d.toJson(0, 1, -1, json, sizeof(json)));
+  TEST_ASSERT_EQUAL_STRING(
+      "{\"type\":\"obd\",\"seq\":1,\"proto\":\"can11/250\",\"car\":\"test\",\"pct\":100.0,\"angle\":-20.0,"
+      "\"temp\":-10,\"a\":0.0,\"b\":123.4}",
+      json);
+  // Without polls there is never anything to send.
+  CanFrame tx;
+  TEST_ASSERT_FALSE(d.nextRequest(0, tx));
 }
 
 // The NC's polled values: injector pulse width (service 22), air flow and lambda (service 01).
@@ -520,6 +537,7 @@ int main() {
   RUN_TEST(test_one_pid_stops_answering);
   RUN_TEST(test_negative_response_and_pending);
   RUN_TEST(test_profile_mazda_nc);
+  RUN_TEST(test_signal_kinds);
   RUN_TEST(test_profile_polls);
   RUN_TEST(test_profiles_fit);
   return UNITY_END();
