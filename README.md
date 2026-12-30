@@ -108,7 +108,7 @@ RaceBox の値は lapcam に最初から入っている `racebox` の source (`:
 },
 "slots": {
   "textfile2": {
-    "template": "{{if .obd.ok}}ACC {{bar 22 .obd.pedal_pct}} {{lpad 5 .obd.pedal_pct}}%\nRPM {{bar 22 (mul .obd.rpm 0.0133334)}} {{lpad 5 .obd.rpm}}\nFUEL {{lpad 5 .obd.fuel_lph}} L/h  WATER {{lpad 3 .obd.coolant_c}} C\nUSED {{trunc 5 (lpad 6 .obd.fuel_l)}}L  {{lpad 5 .obd.fuel_l_1m}}L/min  AVG {{lpad 5 .obd.km_per_l}}km/L{{else}}ACC ---  (no car data){{end}}"
+    "template": "{{if .obd.ok}}ACC {{bar 22 .obd.pedal_pct}} {{lpad 5 .obd.pedal_pct}}%\nRPM {{bar 22 (mul .obd.rpm 0.0133334)}} {{lpad 5 .obd.rpm}}\nFUEL {{lpad 5 .obd.fuel_lph}} L/h  WATER {{lpad 3 .obd.coolant_c}} C\nUSED {{trunc 5 (lpad 6 .obd.fuel_l)}}L  {{lpad 5 .obd.fuel_l_1m}}L/min  AVG {{lpad 5 .obd.km_per_l}}km/L{{else}}CAN OFFLINE{{end}}"
   }
 }
 ```
@@ -123,6 +123,7 @@ USED  0.06L  0.068L/min  AVG   7.1km/L
 - テキスト枠 (`textfile2`) は lapcam の OSD タブで有効にして、38 桁 × 4 行にする。テンプレートも OSD タブで書き換えられる
 - バーは 20 段階 (`bar 22` = 括弧 2 文字 + 20 段)。回転数は 7500 rpm で右端 (`mul .obd.rpm 0.0133334` で 0〜100 にしている。右端を変えるなら 100 ÷ 回転数)
 - `USED` は使った燃料 (L) を小数 2 桁で切り捨てて出す (`trunc 5 (lpad 6 .obd.fuel_l)`: 3 桁で届く値を右寄せして、最後の 1 桁を落とす)。その右は直近 1 分の消費 (L/min) と通算の平均燃費
+- 車の値が 1 秒届かないと `CAN OFFLINE` とだけ出す (`stale_ms`。車に挿していない、エンジンが止まっている、dongle が Wi-Fi に居ない)
 - 使える値は 5006 番の JSON のメンバーそのまま (`.obd.rpm`、`.obd.pedal_pct`、`.obd.inj_ms`、`.obd.fuel_lph` など)。届いていない値は空になる
 - 車が無くても試せる: `python3 tools/fake-obd.py <lapcam のアドレス> 30` が作り物の値を送る
 
