@@ -96,7 +96,7 @@ RaceBox の値は lapcam に最初から入っている `racebox` の source (`:
 },
 "slots": {
   "textfile2": {
-    "template": "{{if .obd.ok}}ACC {{bar 22 .obd.pedal_pct}} {{lpad 5 .obd.pedal_pct}}%\nRPM {{bar 22 (mul .obd.rpm 0.0133334)}} {{lpad 5 .obd.rpm}}\nFUEL {{lpad 5 .obd.fuel_lph}} L/h{{else}}ACC ---  (no car data){{end}}"
+    "template": "{{if .obd.ok}}ACC {{bar 22 .obd.pedal_pct}} {{lpad 5 .obd.pedal_pct}}%\nRPM {{bar 22 (mul .obd.rpm 0.0133334)}} {{lpad 5 .obd.rpm}}\nFUEL {{lpad 5 .obd.fuel_lph}} L/h  WATER {{lpad 3 .obd.coolant_c}} C{{else}}ACC ---  (no car data){{end}}"
   }
 }
 ```
@@ -104,7 +104,7 @@ RaceBox の値は lapcam に最初から入っている `racebox` の source (`:
 ```text
 ACC [#######-------------]  37.1%
 RPM [##############------]  5340
-FUEL 17.28 L/h
+FUEL 17.28 L/h  WATER  90 C
 ```
 
 - テキスト枠 (`textfile2`) は lapcam の OSD タブで有効にして、33 桁 × 3 行にする。テンプレートも OSD タブで書き換えられる
