@@ -194,7 +194,7 @@ Web Bluetooth は HTTPS のページでしか動かないので、GitHub Pages (
 | 特性 | UUID | |
 |---|---|---|
 | status | `9b3c0002-…` | read: `{"racebox":"connected","racebox_device":"…","obd":"running","wifi_ssid":"…","wifi_connected":true,"ip":"…"}` |
-| wifi | `9b3c0003-…` | write: `<ssid>\t<password>`。接続先に足して (同じ SSID があればパスフレーズを替えて) 繋ぎ直す。一覧・並べ替え・削除は command の `wifi-list` / `wifi-up<TAB>ssid` / `wifi-del<TAB>ssid` |
+| wifi | `9b3c0003-…` | write: `<ssid>\t<password>`。接続先に足して (同じ SSID があればパスフレーズを替えて) 繋ぎ直す。一覧・並べ替え・名指し・削除は command の `wifi-list` / `wifi-up<TAB>ssid` / `wifi-use<TAB>ssid`・`wifi-auto` / `wifi-del<TAB>ssid` |
 | live | `9b3c0004-…` | notify: UDP に流しているものを間引いたものと、コマンドの返事。1 つの通知は `[種類][番号 \| 最後なら 0x80][中身]` で、種類は `o` (obd)・`r` (racebox)・`s` (status) が JSON、`l` がコンソールの 1 行。MTU に入らないものは番号順の複数の通知に分かれる |
 | command | `9b3c0005-…` | write: コンソールのコマンド 1 行 (`car-list`、`car-set <名前>`、`car-clear`、`can-survey`、`wifi-list`、`wifi-del<TAB>ssid` など)。返事は live の `l` |
 
@@ -263,6 +263,8 @@ idf.py -p /dev/serial/by-id/usb-Espressif_USB_JTAG_serial_debug_unit_*-if00 flas
   - **繋がったら切れるまでそのまま**: 優先の高いものが後から見つかっても、一覧を並べ替えても、乗り換えない
   - 新しく登録したものは一覧の最後に入る。順番はスマホのページの「↑」か `wifi-up<TAB>ssid` で変える
   - SSID を隠しているネットワークは見つけられない
+  - **接続先を名指しする**: スマホのページの「ここに接続」(`wifi-use<TAB>ssid`) で、今の接続をやめて、その接続先だけを使う (順位も、見つかったかどうかも見ない。
+    SSID を隠しているネットワークにもこれで繋げる)。繋がらなくても他には回らない。「固定を解除」(`wifi-auto`) か電源の入れ直しで、優先順位で選ぶ動きに戻る
 
 ## LED
 

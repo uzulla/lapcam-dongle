@@ -95,6 +95,8 @@ void app::sendUdp(uint16_t port, const char* buf, size_t len) {
 //  - Once connected it stays: nothing is scanned or switched while the link holds, even if a
 //    network higher in the list comes into range or the list changes.
 // A network that hides its SSID is not found.
+// `wifi-use` overrides all this: the dongle leaves the network it is on and uses the named one
+// only (in range or not, first in the list or not), until `wifi-auto` or a restart.
 
 static constexpr int kMaxNets = 8;
 struct WifiNet {
@@ -109,6 +111,9 @@ static esp_timer_handle_t wifiRetryTimer;
 // The saved networks (bit = index in nets) tried without success since the last connection.
 // Guarded by netsLock as well.
 static uint8_t triedNets = 0;
+// The network to use regardless of the order ("" = none: by priority). Not kept across a restart.
+// Guarded by netsLock as well.
+static char pinnedSsid[33];
 
 static void netKey(int i, char* key) { snprintf(key, 4, "n%d", i); }
 
@@ -184,6 +189,7 @@ static const char* deleteWifiNetwork(const char* ssid) {
   xSemaphoreTake(netsLock, portMAX_DELAY);
   const char* err = nullptr;
   triedNets = 0;
+  if (!ssid || strcmp(pinnedSsid, ssid) == 0) pinnedSsid[0] = '\0';
   if (!ssid) {
     netCount = 0;
   } else {
@@ -220,14 +226,40 @@ static const char* raiseWifiNetwork(const char* ssid) {
   return err;
 }
 
-// One "WIFI\t<ssid>\t<open|secured>" line per saved network, in priority order (never the password).
+// Uses this saved network from now on, whatever the order says (nullptr: back to the order,
+// staying on the network it is on). Returns an error message, or nullptr.
+static const char* pinWifiNetwork(const char* ssid) {
+  xSemaphoreTake(netsLock, portMAX_DELAY);
+  const char* err = nullptr;
+  if (!ssid) {
+    pinnedSsid[0] = '\0';
+  } else {
+    int i = 0;
+    while (i < netCount && strcmp(nets[i].ssid, ssid) != 0) i++;
+    if (i == netCount) {
+      err = "no such network";
+    } else {
+      strlcpy(pinnedSsid, ssid, sizeof(pinnedSsid));
+      triedNets = 0;
+    }
+  }
+  xSemaphoreGive(netsLock);
+  return err;
+}
+
+// One "WIFI\t<ssid>\t<open|secured>[\tpinned]" line per saved network, in priority order (never the password).
 static void listWifiNetworks() {
   xSemaphoreTake(netsLock, portMAX_DELAY);
   WifiNet copy[kMaxNets];
   const int n = netCount;
   memcpy(copy, nets, sizeof(copy));
+  char pinned[sizeof(pinnedSsid)];
+  strlcpy(pinned, pinnedSsid, sizeof(pinned));
   xSemaphoreGive(netsLock);
-  for (int i = 0; i < n; i++) app::reply("WIFI\t%s\t%s", copy[i].ssid, copy[i].pass[0] ? "secured" : "open");
+  for (int i = 0; i < n; i++) {
+    app::reply("WIFI\t%s\t%s%s", copy[i].ssid, copy[i].pass[0] ? "secured" : "open",
+               strcmp(copy[i].ssid, pinned) == 0 ? "\tpinned" : "");
+  }
 }
 
 static void scheduleWifiScan(uint32_t ms) {
@@ -249,7 +281,17 @@ static void onWifiScanDone() {
   int pick = -1;
   bool inRange = false;
   xSemaphoreTake(netsLock, portMAX_DELAY);
-  // The first one in the list that is here and has not had its turn.
+  // The one that was asked for by name, whether the scan found it or not.
+  bool pinned = false;
+  for (int k = 0; k < netCount && pinnedSsid[0] && pick < 0; k++) {
+    if (strcmp(nets[k].ssid, pinnedSsid) == 0) pick = k;
+  }
+  if (pick >= 0) {
+    pinned = inRange = true;
+  } else {
+    pinnedSsid[0] = '\0';  // it is not saved any more
+  }
+  // Else the first one in the list that is here and has not had its turn.
   for (int k = 0; k < netCount && pick < 0; k++) {
     bool here = false;
     for (int i = 0; i < count && !here; i++) {
@@ -260,7 +302,7 @@ static void onWifiScanDone() {
     if (!(triedNets & (1 << k))) pick = k;
   }
   if (pick >= 0) {
-    triedNets |= 1 << pick;  // cleared again when it gives us an address
+    if (!pinned) triedNets |= 1 << pick;  // cleared again when it gives us an address
     strlcpy(reinterpret_cast<char*>(cfg.sta.ssid), nets[pick].ssid, sizeof(cfg.sta.ssid));
     strlcpy(reinterpret_cast<char*>(cfg.sta.password), nets[pick].pass, sizeof(cfg.sta.password));
   } else {
@@ -940,6 +982,8 @@ static void dataTask(void*) {
 // Serial console commands (one per line):
 //   wifi-set<TAB><ssid><TAB><password>   remember a network (or change its password) and reconnect
 //   wifi-up<TAB><ssid>                   move one network a place up in the priority order
+//   wifi-use<TAB><ssid>                  use this saved network now and only it (until wifi-auto or a restart)
+//   wifi-auto                            back to choosing by priority (stays on the current network)
 //   wifi-del<TAB><ssid>                  forget one network
 //   wifi-clear                           forget all networks
 //   wifi-list                            saved networks in priority order, one "WIFI<TAB>ssid<TAB>open|secured" line each
@@ -975,6 +1019,16 @@ static void handleCommand(char* line) {
       return;
     }
     app::reply("OK wifi raised");
+  } else if (strncmp(line, "wifi-use\t", 9) == 0) {
+    if (const char* err = pinWifiNetwork(line + 9)) {
+      app::reply("ERR %s", err);
+      return;
+    }
+    app::reply("OK wifi use");
+    if (strcmp(wifiSsid, line + 9) != 0 || broadcastAddr == 0) applyWifiConfig(nullptr);  // leave the current one
+  } else if (strcmp(line, "wifi-auto") == 0) {
+    pinWifiNetwork(nullptr);
+    app::reply("OK wifi auto");
   } else if (strncmp(line, "wifi-del\t", 9) == 0) {
     if (const char* err = deleteWifiNetwork(line + 9)) {
       app::reply("ERR %s", err);
