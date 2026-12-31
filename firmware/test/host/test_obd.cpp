@@ -523,10 +523,11 @@ static void test_profile_polls_only() {
   TEST_ASSERT_FALSE(d.fresh(now));
   TEST_ASSERT_FALSE(d.answering(now));
 
-  // An ECU that answers after 8 ms: 3000 rpm, pedal 50.2 %, 72 km/h, 180 kPa, 20 g/s, lambda 1,
-  // 9.6 L/h, 90 / 100 / 30 degrees. It does not know PID 5A.
+  // An ECU that answers after 8 ms: 3000 rpm, pedal 50.2 % (raw reading 50.2 % too), 72 km/h,
+  // 180 kPa, 20 g/s, lambda 1, 9.6 L/h, 90 / 100 / 30 degrees.
   std::vector<int> asked(256, 0);
-  bool fuelRate = true;
+  bool fuelRate = true, relativePedal = true;
+  uint8_t rawPedal = 0x80;
   auto run = [&](uint32_t ms) {
     CanFrame tx;
     uint32_t answerAt = 0;
@@ -546,7 +547,8 @@ static void test_profile_polls_only() {
       std::vector<uint8_t> a;
       switch (pid) {
         case 0x0C: a = {0x04, 0x41, pid, 0x2E, 0xE0}; break;
-        case 0x49: a = {0x03, 0x41, pid, 0x80}; break;
+        case 0x5A: if (relativePedal) a = {0x03, 0x41, pid, 0x80}; else a = {0x03, 0x7F, 0x01, 0x12}; break;
+        case 0x49: a = {0x03, 0x41, pid, rawPedal}; break;
         case 0x11: a = {0x03, 0x41, pid, 0x40}; break;
         case 0x0D: a = {0x03, 0x41, pid, 72}; break;
         case 0x0B: a = {0x03, 0x41, pid, 180}; break;
@@ -568,15 +570,14 @@ static void test_profile_polls_only() {
   TEST_ASSERT_FALSE(d.fresh(now));  // there is nothing broadcast to be fresh
   // The fast ones are asked for the most, the refused one hardly at all.
   TEST_ASSERT_GREATER_THAN(40, asked[0x0C]);
-  TEST_ASSERT_GREATER_THAN(40, asked[0x49]);
+  TEST_ASSERT_GREATER_THAN(40, asked[0x5A]);
   TEST_ASSERT_GREATER_THAN(asked[0x0D], asked[0x0C]);
   TEST_ASSERT_INT_WITHIN(1, 3, asked[0x05]);
-  TEST_ASSERT_LESS_THAN(5, asked[0x5A]);
   char json[768];
   TEST_ASSERT_GREATER_THAN(0, d.toJson(now, 7, 14100, json, sizeof(json)));
   TEST_ASSERT_EQUAL_STRING(
       "{\"type\":\"obd\",\"seq\":7,\"proto\":\"can11/500\",\"car\":\"vw-golf7-gti\",\"rpm\":3000,\"pedal_pct\":50.2,"
-      "\"throttle_pct\":25.1,\"speed_kmh\":72,\"map_kpa\":180,\"maf_gps\":20.00,\"lambda\":1.000,\"fuel_lph_ecu\":9.60,"
+      "\"pedal_raw_pct\":50.2,\"throttle_pct\":25.1,\"speed_kmh\":72,\"map_kpa\":180,\"maf_gps\":20.00,\"lambda\":1.000,\"fuel_lph_ecu\":9.60,"
       "\"coolant_c\":90,\"oil_c\":100,\"intake_c\":30,\"fuel_lph\":9.60,\"batt_v\":14.1}",
       json);
   // The fuel flow is the ECU's own figure; without it, worked out from the air and lambda.
@@ -590,12 +591,27 @@ static void test_profile_polls_only() {
   TEST_ASSERT_TRUE(d.fuelFlowMilli(now, v));
   TEST_ASSERT_EQUAL(6574, v);
 
+  // An ECU without the 0-100 pedal value: it is hardly asked for any more, and pedal_pct comes
+  // from the raw reading, stretched from 15-85 % to 0-100 %.
+  relativePedal = false;
+  now += obd::Decoder::kPollStaleMs;
+  std::fill(asked.begin(), asked.end(), 0);
+  for (const auto& [raw, want] : std::vector<std::pair<uint8_t, const char*>>{
+           {0x80, "\"pedal_raw_pct\":50.2,"}, {0x80, ",\"pedal_pct\":50.3,"}, {38, ",\"pedal_pct\":0.0,"},
+           {20, ",\"pedal_pct\":0.0,"}, {217, ",\"pedal_pct\":100.0,"}, {255, ",\"pedal_pct\":100.0,"}}) {
+    rawPedal = raw;
+    run(2000);
+    TEST_ASSERT_GREATER_THAN(0, d.toJson(now, 7, 14100, json, sizeof(json)));
+    TEST_ASSERT_NOT_NULL_MESSAGE(strstr(json, want), json);
+  }
+  TEST_ASSERT_LESS_THAN(8, asked[0x5A]);
+
   // The ECU goes quiet (ignition off): nothing is answering any more, and the asking thins out.
   CanFrame tx;
   int sent = 0;
   for (const uint32_t end = now + 10000; now < end; now++) sent += d.nextRequest(now, tx);
   TEST_ASSERT_FALSE(d.answering(now));
-  TEST_ASSERT_LESS_THAN(70, sent);  // 12 values, three tries each, then one each every 5 s
+  TEST_ASSERT_LESS_THAN(70, sent);  // 12 values, up to three tries each, then one each every 5 s
 }
 
 // Fuel used, distance and fuel economy from the flow and the speed.

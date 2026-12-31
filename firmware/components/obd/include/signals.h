@@ -52,6 +52,10 @@ struct Profile {
   const Poll* polls = nullptr;
   size_t pollCount = 0;
   uint32_t reqId = 0, respId = 0;
+  // Optional: where the pedal's raw reading (a poll named pedal_raw_pct) sits when released and
+  // when floored, in thousandths of a percent. While pedal_pct itself is not answered, it is
+  // worked out from the raw reading stretched over this range.
+  int32_t pedalRawMinMilli = 0, pedalRawMaxMilli = 0;
 };
 
 extern const Profile kProfiles[];
