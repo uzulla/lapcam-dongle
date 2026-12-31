@@ -131,7 +131,7 @@
 
 <section>
   <h2>Wi-Fi 接続先（NVS）</h2>
-  <p class="muted" style="margin:0 0 8px;font-size:14px">lapcam と同じネットワークを登録します（8 件まで）。上にあるものほど優先で、見つかった中でいちばん上のものに繋ぎます。繋がったら、切れるまでそのまま使い続けます。</p>
+  <p class="muted" style="margin:0 0 8px;font-size:14px">lapcam と同じネットワークを登録します（8 件まで）。上にあるものほど優先で、見つかった中でいちばん上のものに繋ぎます。繋がったら、切れるまでそのまま使い続けます。「ここに接続」を押すと、今の接続をやめてその接続先だけを使います（「固定を解除」を押すか、dongle の電源を入れ直すまで）。</p>
   <ul class="nets" id="nets"><li class="muted">—</li></ul>
   <label for="ssid">SSID</label>
   <input id="ssid" autocapitalize="off" autocomplete="off">
@@ -436,7 +436,15 @@ function showNets() {
   nets.forEach((n, i) => {
     const li = document.createElement('li');
     const using = n.ssid === wifiSsid ? ' <span class="ok">使用中</span>' : '';
-    li.innerHTML = `<span><span class="muted">${i + 1}.</span> ${esc(n.ssid)}${using}${n.open ? ' <span class="muted">パスフレーズなし</span>' : ''}</span><span class="row"></span>`;
+    const pinned = n.pinned ? ' <span class="warn">固定中</span>' : '';
+    li.innerHTML = `<span><span class="muted">${i + 1}.</span> ${esc(n.ssid)}${using}${pinned}${n.open ? ' <span class="muted">パスフレーズなし</span>' : ''}</span><span class="row"></span>`;
+    const use = document.createElement('button');
+    use.textContent = n.pinned ? '固定を解除' : 'ここに接続';
+    use.title = n.pinned ? '優先順位で選ぶ動きに戻す（今の接続はそのまま）' : '今の接続をやめて、ここだけを使う';
+    use.onclick = async () => {
+      try { await command(n.pinned ? 'wifi-auto' : `wifi-use\t${n.ssid}`); await command('wifi-list'); }
+      catch (e) { log(`切り替えに失敗: ${e.message}`); }
+    };
     const up = document.createElement('button');
     up.textContent = '↑';
     up.title = '優先順位を上げる';
@@ -452,7 +460,7 @@ function showNets() {
       try { await command(`wifi-del\t${n.ssid}`); await command('wifi-list'); }
       catch (e) { log(`削除に失敗: ${e.message}`); }
     };
-    li.lastChild.append(up, del);
+    li.lastChild.append(use, up, del);
     ul.appendChild(li);
   });
 }
@@ -468,8 +476,8 @@ function onLine(line) {
   };
   if (CAM_LINES[line]) $('cam_msg').textContent = CAM_LINES[line];
   if (line.startsWith('WIFI\t')) {
-    const [, ssid, kind] = line.split('\t');
-    netsNext.push({ ssid, open: kind === 'open' });
+    const [, ssid, kind, pin] = line.split('\t');
+    netsNext.push({ ssid, open: kind === 'open', pinned: pin === 'pinned' });
     return;
   }
   if (line === 'OK wifi-list') {
@@ -558,7 +566,9 @@ function demoCommand(line) {
   if (line === 'car-list') { say('CAR mazda-nc\tMazda MX-5 / Roadster NC\t500000 bit/s\t13 values', 50); say('OK', 60); }
   else if (line.startsWith('car-set ')) { demoCar = line.slice(8); say(`OK car ${demoCar}`, 50); }
   else if (line === 'car-clear') { demoCar = ''; say('OK car (none)', 50); }
-  else if (line === 'wifi-list') { demoNets.forEach((n, i) => say(`WIFI\t${n.ssid}\t${n.open ? 'open' : 'secured'}`, 40 + i)); say('OK wifi-list', 60); }
+  else if (line === 'wifi-list') { demoNets.forEach((n, i) => say(`WIFI\t${n.ssid}\t${n.open ? 'open' : 'secured'}${n.ssid === demoPinned ? '\tpinned' : ''}`, 40 + i)); say('OK wifi-list', 60); }
+  else if (line.startsWith('wifi-use\t')) { demoPinned = line.slice(9); say('OK wifi use', 30); }
+  else if (line === 'wifi-auto') { demoPinned = ''; say('OK wifi auto', 30); }
   else if (line.startsWith('wifi-up\t')) {
     const i = demoNets.findIndex(n => n.ssid === line.slice(8));
     if (i > 0) demoNets.splice(i - 1, 2, demoNets[i], demoNets[i - 1]);
@@ -595,7 +605,7 @@ function demoCommand(line) {
   }
   return Promise.resolve();
 }
-let demoCar = 'mazda-nc', demoFuelT0 = 0, demoT = 0;
+let demoCar = 'mazda-nc', demoFuelT0 = 0, demoT = 0, demoPinned = '';
 const demoFlip = { vflip: false, hflip: false };
 let demoNets = [{ ssid: 'HomeAP', open: false }, { ssid: 'lapcam-pit', open: false }, { ssid: 'TrackGuest', open: true }];
 if (demo) {
