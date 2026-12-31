@@ -99,6 +99,13 @@
     <span id="rb_msg" class="muted num"></span>
   </div>
   <div class="kv num stale" id="rb_kv"><b>—</b><span class="muted">—</span></div>
+  <h3 style="margin:12px 0 4px;font-size:15px">接続する RaceBox</h3>
+  <ul class="nets" id="rbs"><li class="muted">—</li></ul>
+  <div class="row">
+    <button id="rbscan" disabled>まわりの RaceBox を探す</button>
+    <span id="rbs_msg" class="muted"></span>
+  </div>
+  <p class="muted" style="margin:6px 0 0">固定すると、その RaceBox にだけ繋ぎます（電源を切っても覚えています）。固定を解除すると、最初に見つかった RaceBox に繋ぎます。探している間（4 秒）は RaceBox との接続が切れます。</p>
 </section>
 
 <section>
@@ -172,7 +179,7 @@ function log(msg) {
 function esc(s) { return String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
 
 function setConnected(on) {
-  for (const id of ['disconnect', 'car_set', 'survey', 'setwifi', 'fuelreset', 'campass_set', 'campass_clear']) $(id).disabled = !on;
+  for (const id of ['disconnect', 'car_set', 'survey', 'setwifi', 'fuelreset', 'rbscan', 'campass_set', 'campass_clear']) $(id).disabled = !on;
   $('connect').disabled = on;
   $('connstate').textContent = on ? `接続中: ${device ? device.name : 'demo'}` : '未接続';
   $('connstate').className = on ? 'ok' : 'muted';
@@ -206,6 +213,7 @@ $('connect').onclick = async () => {
     log('接続しました');
     await command('car-list');
     await command('wifi-list');
+    await command('rb-list');
   } catch (e) {
     log(`接続失敗: ${e.message}`);
   }
@@ -470,6 +478,40 @@ function showNets() {
   });
 }
 
+let rbs = null, rbsNext = [];
+function showRbs() {
+  const ul = $('rbs');
+  ul.innerHTML = '';
+  if (!rbs) { ul.innerHTML = '<li class="muted">—</li>'; return; }
+  if (!rbs.length) { ul.innerHTML = '<li class="muted">見つかっていません</li>'; return; }
+  for (const r of rbs) {
+    const li = document.createElement('li');
+    const using = r.connected ? ' <span class="ok">接続中</span>' : '';
+    const pinned = r.pinned ? ' <span class="warn">固定中</span>' : '';
+    const rssi = r.rssi === null ? (r.connected ? '' : ' <span class="muted">見えていません</span>') : ` <span class="muted">${r.rssi} dBm</span>`;
+    li.innerHTML = `<span>${esc(r.name)}${using}${pinned}${rssi}</span><span class="row"></span>`;
+    const use = document.createElement('button');
+    use.textContent = r.pinned ? '固定を解除' : 'これに固定';
+    use.title = r.pinned ? 'どの RaceBox でも繋ぐ動きに戻す（今の接続はそのまま）' : 'この RaceBox にだけ繋ぐ';
+    use.onclick = async () => {
+      try { await command(r.pinned ? 'rb-auto' : `rb-use\t${r.name}`); await command('rb-list'); }
+      catch (e) { log(`切り替えに失敗: ${e.message}`); }
+    };
+    li.lastChild.append(use);
+    ul.appendChild(li);
+  }
+}
+$('rbscan').onclick = async () => {
+  try {
+    await command('rb-scan');
+    $('rbs_msg').textContent = '探しています…';
+    setTimeout(async () => {
+      $('rbs_msg').textContent = '';
+      try { await command('rb-list'); } catch (e) { log(`一覧を取れません: ${e.message}`); }
+    }, 4500);
+  } catch (e) { log(`探せません: ${e.message}`); }
+};
+
 function onLine(line) {
   const CAM_LINES = {
     'OK camera password saved': 'パスワードを保存しました', 'OK camera password cleared': 'パスワードを消しました',
@@ -483,6 +525,16 @@ function onLine(line) {
   if (line.startsWith('WIFI\t')) {
     const [, ssid, kind, pin] = line.split('\t');
     netsNext.push({ ssid, open: kind === 'open', pinned: pin === 'pinned' });
+    return;
+  }
+  if (line.startsWith('RB\t')) {
+    const [, name, rssi, flags = ''] = line.split('\t');
+    rbsNext.push({ name, rssi: rssi === '-' ? null : +rssi, connected: flags.includes('connected'), pinned: flags.includes('pinned') });
+    return;
+  }
+  if (line === 'OK rb-list') {
+    rbs = rbsNext; rbsNext = [];
+    showRbs();
     return;
   }
   if (line === 'OK wifi-list') {
@@ -572,6 +624,10 @@ function demoCommand(line) {
   else if (line.startsWith('car-set ')) { demoCar = line.slice(8); say(`OK car ${demoCar}`, 50); }
   else if (line === 'car-clear') { demoCar = ''; say('OK car (none)', 50); }
   else if (line === 'wifi-list') { demoNets.forEach((n, i) => say(`WIFI\t${n.ssid}\t${n.open ? 'open' : 'secured'}${n.ssid === demoPinned ? '\tpinned' : ''}`, 40 + i)); say('OK wifi-list', 60); }
+  else if (line === 'rb-list') { demoRbs.forEach((n, i) => say(`RB\t${n}\t${i ? -71 : -48}\t${[i ? '' : 'connected', n === demoRbPin ? 'pinned' : ''].filter(Boolean).join(',')}`, 40 + i)); say('OK rb-list', 60); }
+  else if (line.startsWith('rb-use\t')) { demoRbPin = line.slice(7); say('OK racebox pinned', 30); }
+  else if (line === 'rb-auto') { demoRbPin = ''; say('OK racebox auto', 30); }
+  else if (line === 'rb-scan') { say('OK looking for RaceBoxes', 30); }
   else if (line.startsWith('wifi-use\t')) { demoPinned = line.slice(9); say('OK wifi use', 30); }
   else if (line === 'wifi-auto') { demoPinned = ''; say('OK wifi auto', 30); }
   else if (line.startsWith('wifi-up\t')) {
@@ -611,12 +667,15 @@ function demoCommand(line) {
   return Promise.resolve();
 }
 let demoCar = 'mazda-nc', demoFuelT0 = 0, demoT = 0, demoPinned = '';
+const demoRbs = ['RaceBox Mini 0123456789', 'RaceBox Mini S 2233445566'];
+let demoRbPin = '';
 const demoFlip = { vflip: false, hflip: false };
 let demoNets = [{ ssid: 'HomeAP', open: false }, { ssid: 'lapcam-pit', open: false }, { ssid: 'TrackGuest', open: true }];
 if (demo) {
   setConnected(true);
   command('car-list');
   command('wifi-list');
+  command('rb-list');
   const demoBeacon = () => onMessage('c', JSON.stringify({ type: 'lapcam-beacon', v: 1, seq: 1, host: 'lapcam-f7d5', iface: 'wlan0', ip: '192.168.11.112', lapcam: 'v3.0.0', uptime_s: 943, stream: { state: 'streaming', elapsed_s: 866 }, rssi_dbm: -41, mem_free_mb: 57, load1: '2.08' }));
   demoBeacon(); setInterval(demoBeacon, 5000);
   const t0 = performance.now();
