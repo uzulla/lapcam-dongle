@@ -364,9 +364,10 @@ const CAR_LABELS = {
   coolant_c: ['水温', '°C'], intake_c: ['吸気温', '°C'], oil_c: ['油温', '°C'], map_kpa: ['吸気圧', 'kPa'],
   maf_gps: ['吸入空気量', 'g/s'], timing_deg: ['点火時期', '°'], fuel_pct: ['燃料', '%'], baro_kpa: ['大気圧', 'kPa'],
   ecu_v: ['ECU 電圧', 'V'], ambient_c: ['外気温', '°C'], batt_v: ['電源電圧', 'V'],
-  lambda: ['空燃比 λ', ''], pedal_raw_pct: ['アクセル（生の値）', '%'], fuel_lph_ecu: ['燃料流量（ECU の値）', 'L/h'], fuel_lph_raw: ['燃料流量（平滑化前）', 'L/h'], fuel_l: ['燃料の積算', 'L'], trip_km: ['積算距離', 'km'],
+  lambda: ['空燃比 λ', ''], pedal_raw_pct: ['アクセル（生の値）', '%'], fuel_lph_ecu: ['燃料流量（ECU の値）', 'L/h'], fuel_lph_raw: ['燃料流量（平滑化前）', 'L/h'], fuel_src: ['燃料流量の出どころ', ''], fuel_l: ['燃料の積算', 'L'], trip_km: ['積算距離', 'km'],
   km_per_l: ['平均燃費', 'km/L'], fuel_l_1m: ['直近 1 分の消費', 'L/min'], fuel_l_1h: ['直近 1 時間の消費', 'L/h'],
 };
+const FUEL_SRC = { maf: '吸入空気量と空燃比から計算', ecu: 'ECU の値', map: '吸気圧と回転数からの推定（粗い）' };
 const CAR_BIG = ['rpm', 'speed_kmh'];
 // バー: [右端の値, 単位, 小数の桁]。噴射パルス幅と燃料流量の右端は NC (2.0L) の全開あたりを目安にした値
 const CAR_BARS = { pedal_pct: [100, '%', 1], throttle_pct: [100, '%', 1], inj_ms: [20, 'ms', 2], fuel_lph: [50, 'L/h', 1] };
@@ -386,9 +387,10 @@ function showCar(j) {
     $('b_' + k).style.width = has ? `${Math.max(0, Math.min(100, j[k] / max * 100))}%` : '0';
   }
   const rows = [];
-  for (const [k, v] of Object.entries(j)) {
+  for (let [k, v] of Object.entries(j)) {
     if (CAR_META.includes(k) || CAR_BIG.includes(k) || k in CAR_BARS) continue;
     const [label, unit] = CAR_LABELS[k] || [k, ''];
+    if (k === 'fuel_src') v = FUEL_SRC[v] || v;
     rows.push(`<b>${esc(label)}</b><span>${esc(v)} <span class="muted">${unit}</span></span>`);
   }
   $('car_kv').innerHTML = rows.join('');

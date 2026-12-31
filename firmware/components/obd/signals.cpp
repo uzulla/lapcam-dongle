@@ -36,18 +36,20 @@ static const Poll kMazdaNcPolls[] = {
 // everything is asked from the engine ECU (7E0 / 7E8), with standard OBD-II PIDs (service 01)
 // whose scaling the standard fixes. Which of them this ECU answers is not checked on a car; one
 // it refuses is simply left out (and asked again only now and then).
-//  - pedal_pct is PID 5A, the relative accelerator pedal position (0-100). pedal_raw_pct is
-//    PID 49 ("accelerator pedal position D"), which on this car reads about 15 % released and
-//    about 85 % floored (seen on a Golf 7.5 GTI). Neither is made up from the other: if the ECU
-//    does not answer 5A there is no pedal_pct, so that a wrong setting shows.
-//  - fuel_lph_ecu is PID 5E, the ECU's own fuel rate; fuel_lph uses it, or maf_gps and lambda.
+//  - pedal_pct is made from PID 49 ("accelerator pedal position D"), which on this car reads
+//    14.9 % released and 80 % floored (seen on a Golf 7.5 GTI): 15 and below is 0, 80 is 100.
+//    The reading itself is pedal_raw_pct. PID 5A (relative pedal position) is no use on this
+//    car: pedal_pct from it stayed at zero.
+//  - fuel_lph is worked out from maf_gps and lambda. fuel_lph_ecu is PID 5E, the ECU's own fuel
+//    rate; it is still asked for and shown, but on this car nothing came of it, so it is used
+//    only when there is no air flow. Without either, the air is estimated from map_kpa, rpm and
+//    intake_c (speed-density, 1984 cc filling to 90 %): rough, and marked "fuel_src":"map".
 //  - map_kpa is the absolute manifold pressure: boost is map_kpa minus the air pressure (~100).
-// The periods ask for about 80 answers a second, about what one ECU gives; when it is slower,
+// The periods ask for about 70 answers a second, about what one ECU gives; when it is slower,
 // the values wait their turn (the one overdue the longest goes first).
 static const Poll kVwGolf7GtiPolls[] = {
     {"rpm", 0x01, 0x0C, 2, 1, 4, 0, 0, 50},
-    {"pedal_pct", 0x01, 0x5A, 1, 100, 255, 0, 1, 50},
-    {"pedal_raw_pct", 0x01, 0x49, 1, 100, 255, 0, 1, 100},
+    {"pedal_raw_pct", 0x01, 0x49, 1, 100, 255, 0, 1, 50, "pedal_pct", 15000, 80000},
     {"throttle_pct", 0x01, 0x11, 1, 100, 255, 0, 1, 200},
     {"speed_kmh", 0x01, 0x0D, 1, 1, 1, 0, 0, 200},
     {"map_kpa", 0x01, 0x0B, 1, 1, 1, 0, 0, 200},
@@ -56,14 +58,14 @@ static const Poll kVwGolf7GtiPolls[] = {
     {"fuel_lph_ecu", 0x01, 0x5E, 2, 1, 20, 0, 2, 500},
     {"coolant_c", 0x01, 0x05, 1, 1, 1, -40000, 0, 1000},
     {"oil_c", 0x01, 0x5C, 1, 1, 1, -40000, 0, 2000},
-    {"intake_c", 0x01, 0x0F, 1, 1, 1, -40000, 0, 2000},
+    {"intake_c", 0x01, 0x0F, 1, 1, 1, -40000, 0, 1000},
 };
 
 const Profile kProfiles[] = {
     {"mazda-nc", "Mazda MX-5 / Roadster NC", 500000, kMazdaNc, sizeof(kMazdaNc) / sizeof(kMazdaNc[0]),
      kMazdaNcPolls, sizeof(kMazdaNcPolls) / sizeof(kMazdaNcPolls[0]), 0x7E0, 0x7E8},
     {"vw-golf7-gti", "VW Golf 7 / 7.5 GTI (MQB)", 500000, nullptr, 0,
-     kVwGolf7GtiPolls, sizeof(kVwGolf7GtiPolls) / sizeof(kVwGolf7GtiPolls[0]), 0x7E0, 0x7E8},
+     kVwGolf7GtiPolls, sizeof(kVwGolf7GtiPolls) / sizeof(kVwGolf7GtiPolls[0]), 0x7E0, 0x7E8, 1984, 90},
 };
 const size_t kProfileCount = sizeof(kProfiles) / sizeof(kProfiles[0]);
 
@@ -185,6 +187,14 @@ int64_t Decoder::pollMilli(size_t i) const {
   return static_cast<int64_t>(polls_[i].raw) * 1000 * p.mul / p.div + p.offsetMilli;
 }
 
+int64_t Decoder::scaledMilli(size_t i) const {
+  const Poll& p = profile_.polls[i];
+  int64_t v = (pollMilli(i) - p.zeroMilli) * 100000 / (p.fullMilli - p.zeroMilli);
+  if (v < 0) v = 0;
+  if (v > 100000) v = 100000;
+  return v;
+}
+
 bool Decoder::pollFresh(size_t i, uint32_t nowMs) const {
   return polls_[i].have && nowMs - polls_[i].atMs <= kPollStaleMs;
 }
@@ -211,9 +221,11 @@ bool Decoder::valueMilli(const char* key, uint32_t nowMs, int64_t& out) const {
     return true;
   }
   for (size_t i = 0; i < profile_.pollCount && i < kMaxPolls; i++) {
-    if (strcmp(profile_.polls[i].key, key) != 0) continue;
+    const Poll& p = profile_.polls[i];
+    const bool scaled = p.scaledKey && strcmp(p.scaledKey, key) == 0;
+    if (!scaled && strcmp(p.key, key) != 0) continue;
     if (!pollFresh(i, nowMs)) return false;
-    out = pollMilli(i);
+    out = scaled ? scaledMilli(i) : pollMilli(i);
     return true;
   }
   return false;
@@ -221,19 +233,46 @@ bool Decoder::valueMilli(const char* key, uint32_t nowMs, int64_t& out) const {
 
 // Fuel flow worked out from the air: fuel = air / (14.7 * lambda), petrol at 0.745 kg/L.
 //   L/h = maf[g/s] / (14.7 * lambda) * 3600 / 745
-bool Decoder::fuelFlowMilli(uint32_t nowMs, int64_t& out) const {
-  int64_t maf = -1, lambda = -1;
+// Without an air flow value, the air is what the cylinders take in (speed-density):
+//   g/s = map[kPa] * displacement[L] * rpm / 120 * fill / (0.287 * T[K])
+bool Decoder::fuelFlowMilli(uint32_t nowMs, int64_t& out, const char** src) const {
+  int64_t maf = -1, lambda = -1, ecu = -1, map = -1, rpm = -1, intake = 0;
+  bool haveIntake = false;
   for (size_t i = 0; i < profile_.pollCount && i < kMaxPolls; i++) {
     if (!pollFresh(i, nowMs)) continue;
-    if (strcmp(profile_.polls[i].key, "fuel_lph_ecu") == 0) {
-      out = pollMilli(i);
-      return true;
+    const char* key = profile_.polls[i].key;
+    if (strcmp(key, "fuel_lph_ecu") == 0) ecu = pollMilli(i);
+    if (strcmp(key, "maf_gps") == 0) maf = pollMilli(i);
+    if (strcmp(key, "lambda") == 0) lambda = pollMilli(i);
+    if (strcmp(key, "map_kpa") == 0) map = pollMilli(i);
+    if (strcmp(key, "rpm") == 0) rpm = pollMilli(i);
+    if (strcmp(key, "intake_c") == 0) {
+      intake = pollMilli(i);
+      haveIntake = true;
     }
-    if (strcmp(profile_.polls[i].key, "maf_gps") == 0) maf = pollMilli(i);
-    if (strcmp(profile_.polls[i].key, "lambda") == 0) lambda = pollMilli(i);
   }
-  if (maf < 0 || lambda <= 0) return false;
-  out = maf * 7200000 / (lambda * 21903);
+  int64_t fromMaf = -1, fromMap = -1;
+  if (lambda > 0) {
+    if (maf >= 0) fromMaf = maf * 7200000 / (lambda * 21903);
+    if (profile_.displacementMl && map >= 0 && rpm >= 0 && haveIntake && intake > -273000) {
+      const int64_t air = map * profile_.displacementMl * (rpm / 1000) * profile_.fillPct /
+                          (3444 * (intake + 273000));
+      fromMap = air * 7200000 / (lambda * 21903);
+    }
+  }
+  const int64_t flows[] = {fromMaf, ecu, fromMap};
+  static const char* const kNames[] = {"maf", "ecu", "map"};
+  int pick = -1;
+  for (int i = 0; i < 3; i++) {
+    if (flows[i] > 0) {
+      pick = i;
+      break;
+    }
+    if (flows[i] == 0 && pick < 0) pick = i;
+  }
+  if (pick < 0) return false;
+  out = flows[pick];
+  if (src) *src = kNames[pick];
   return true;
 }
 
@@ -258,13 +297,22 @@ size_t Decoder::toJson(uint32_t nowMs, uint32_t seq, int battMv, char* buf, size
     if (w <= 0 || static_cast<size_t>(w) >= size - n) return 0;
     n = appendFixed(buf, size, n + w, pollMilli(i), p.decimals);
     if (!n) return 0;
+    if (!p.scaledKey) continue;
+    w = snprintf(buf + n, size - n, ",\"%s\":", p.scaledKey);
+    if (w <= 0 || static_cast<size_t>(w) >= size - n) return 0;
+    n = appendFixed(buf, size, n + w, scaledMilli(i), 1);
+    if (!n) return 0;
   }
   int64_t flow;
-  if (fuelFlowMilli(nowMs, flow)) {
+  const char* src = nullptr;
+  if (fuelFlowMilli(nowMs, flow, &src)) {
     w = snprintf(buf + n, size - n, meter ? ",\"fuel_lph_raw\":" : ",\"fuel_lph\":");
     if (w <= 0 || static_cast<size_t>(w) >= size - n) return 0;
     n = appendFixed(buf, size, n + w, flow, 2);
     if (!n) return 0;
+    w = snprintf(buf + n, size - n, ",\"fuel_src\":\"%s\"", src);
+    if (w <= 0 || static_cast<size_t>(w) >= size - n) return 0;
+    n += w;
   }
   if (meter) {
     n = meter->appendJson(buf, size, n);

@@ -468,7 +468,7 @@ static void test_profile_polls() {
   char json[768];
   TEST_ASSERT_GREATER_THAN(0, d.toJson(now, 1, -1, json, sizeof(json)));
   // 20 g/s of air at lambda 1: 20 / 14.7 * 3600 / 745 = 6.57 L/h.
-  TEST_ASSERT_NOT_NULL(strstr(json, "\"inj_ms\":4.00,\"maf_gps\":20.00,\"lambda\":1.000,\"fuel_lph\":6.57}"));
+  TEST_ASSERT_NOT_NULL(strstr(json, "\"inj_ms\":4.00,\"maf_gps\":20.00,\"lambda\":1.000,\"fuel_lph\":6.57,\"fuel_src\":\"maf\"}"));
 
   // With a meter: the flow as it is right now under another name, then the meter's values.
   obd::FuelMeter meter;
@@ -477,7 +477,7 @@ static void test_profile_polls() {
   meter.update(now, true, 3000, true, 60000);
   meter.update(now + 40, true, 5000, true, 60000);
   TEST_ASSERT_GREATER_THAN(0, d.toJson(now, 1, -1, json, sizeof(json), &meter));
-  TEST_ASSERT_NOT_NULL(strstr(json, "\"lambda\":1.000,\"fuel_lph_raw\":6.57,\"fuel_lph\":4.00,\"fuel_l\":0.000,\"fuel_l_1m\":0.000,\"fuel_l_1h\":0.000,\"trip_km\":0.00}"));
+  TEST_ASSERT_NOT_NULL(strstr(json, "\"lambda\":1.000,\"fuel_lph_raw\":6.57,\"fuel_src\":\"maf\",\"fuel_lph\":4.00,\"fuel_l\":0.000,\"fuel_l_1m\":0.000,\"fuel_l_1h\":0.000,\"trip_km\":0.00}"));
 
   // A value the ECU refuses is asked for rarely; the others go on, and fuel_lph does not need it.
   refusePulseWidth = true;
@@ -523,10 +523,12 @@ static void test_profile_polls_only() {
   TEST_ASSERT_FALSE(d.fresh(now));
   TEST_ASSERT_FALSE(d.answering(now));
 
-  // An ECU that answers after 8 ms: 3000 rpm, pedal 50.2 % (raw reading 50.2 % too), 72 km/h,
-  // 180 kPa, 20 g/s, lambda 1, 9.6 L/h, 90 / 100 / 30 degrees.
+  // An ECU that answers after 8 ms: 3000 rpm, pedal reading 50.2 %, 72 km/h, 180 kPa, 20 g/s,
+  // lambda 1, 9.6 L/h, 90 / 100 / 30 degrees. 0 = the value is there, 1 = it reads zero,
+  // 2 = the ECU refuses it.
   std::vector<int> asked(256, 0);
-  bool fuelRate = true, relativePedal = true;
+  int fuelRate = 0, airFlow = 0;
+  uint8_t pedal = 0x80;
   auto run = [&](uint32_t ms) {
     CanFrame tx;
     uint32_t answerAt = 0;
@@ -546,14 +548,21 @@ static void test_profile_polls_only() {
       std::vector<uint8_t> a;
       switch (pid) {
         case 0x0C: a = {0x04, 0x41, pid, 0x2E, 0xE0}; break;
-        case 0x5A: if (relativePedal) a = {0x03, 0x41, pid, 0x80}; else a = {0x03, 0x7F, 0x01, 0x12}; break;
-        case 0x49: a = {0x03, 0x41, pid, 0x80}; break;
+        case 0x49: a = {0x03, 0x41, pid, pedal}; break;
         case 0x11: a = {0x03, 0x41, pid, 0x40}; break;
         case 0x0D: a = {0x03, 0x41, pid, 72}; break;
         case 0x0B: a = {0x03, 0x41, pid, 180}; break;
-        case 0x10: a = {0x04, 0x41, pid, 0x07, 0xD0}; break;
+        case 0x10:
+          if (airFlow == 0) a = {0x04, 0x41, pid, 0x07, 0xD0};
+          else if (airFlow == 1) a = {0x04, 0x41, pid, 0x00, 0x00};
+          else a = {0x03, 0x7F, 0x01, 0x12};
+          break;
         case 0x34: a = {0x06, 0x41, pid, 0x80, 0x00, 0x80, 0x00}; break;
-        case 0x5E: if (fuelRate) a = {0x04, 0x41, pid, 0x00, 0xC0}; else a = {0x03, 0x7F, 0x01, 0x12}; break;
+        case 0x5E:
+          if (fuelRate == 0) a = {0x04, 0x41, pid, 0x00, 0xC0};
+          else if (fuelRate == 1) a = {0x04, 0x41, pid, 0x00, 0x00};
+          else a = {0x03, 0x7F, 0x01, 0x12};
+          break;
         case 0x05: a = {0x03, 0x41, pid, 130}; break;
         case 0x5C: a = {0x03, 0x41, pid, 140}; break;
         case 0x0F: a = {0x03, 0x41, pid, 70}; break;
@@ -569,44 +578,80 @@ static void test_profile_polls_only() {
   TEST_ASSERT_FALSE(d.fresh(now));  // there is nothing broadcast to be fresh
   // The fast ones are asked for the most, the refused one hardly at all.
   TEST_ASSERT_GREATER_THAN(40, asked[0x0C]);
-  TEST_ASSERT_GREATER_THAN(40, asked[0x5A]);
+  TEST_ASSERT_GREATER_THAN(40, asked[0x49]);
+  TEST_ASSERT_EQUAL(0, asked[0x5A]);  // the relative pedal position is no use on this car
   TEST_ASSERT_GREATER_THAN(asked[0x0D], asked[0x0C]);
   TEST_ASSERT_INT_WITHIN(1, 3, asked[0x05]);
   char json[768];
   TEST_ASSERT_GREATER_THAN(0, d.toJson(now, 7, 14100, json, sizeof(json)));
   TEST_ASSERT_EQUAL_STRING(
-      "{\"type\":\"obd\",\"seq\":7,\"proto\":\"can11/500\",\"car\":\"vw-golf7-gti\",\"rpm\":3000,\"pedal_pct\":50.2,"
-      "\"pedal_raw_pct\":50.2,\"throttle_pct\":25.1,\"speed_kmh\":72,\"map_kpa\":180,\"maf_gps\":20.00,\"lambda\":1.000,\"fuel_lph_ecu\":9.60,"
-      "\"coolant_c\":90,\"oil_c\":100,\"intake_c\":30,\"fuel_lph\":9.60,\"batt_v\":14.1}",
+      "{\"type\":\"obd\",\"seq\":7,\"proto\":\"can11/500\",\"car\":\"vw-golf7-gti\",\"rpm\":3000,"
+      "\"pedal_raw_pct\":50.2,\"pedal_pct\":54.1,\"throttle_pct\":25.1,\"speed_kmh\":72,\"map_kpa\":180,\"maf_gps\":20.00,\"lambda\":1.000,"
+      "\"fuel_lph_ecu\":9.60,\"coolant_c\":90,\"oil_c\":100,\"intake_c\":30,\"fuel_lph\":6.57,\"fuel_src\":\"maf\",\"batt_v\":14.1}",
       json);
-  // The fuel flow is the ECU's own figure; without it, worked out from the air and lambda.
   int64_t v;
-  TEST_ASSERT_TRUE(d.fuelFlowMilli(now, v));
-  TEST_ASSERT_EQUAL(9600, v);
   TEST_ASSERT_TRUE(d.valueMilli("speed_kmh", now, v));
   TEST_ASSERT_EQUAL(72000, v);
-  fuelRate = false;
-  run(3000);
-  TEST_ASSERT_TRUE(d.fuelFlowMilli(now, v));
-  TEST_ASSERT_EQUAL(6574, v);
 
-  // An ECU without the 0-100 pedal value: it is hardly asked for any more, and there is no
-  // pedal_pct at all (it is not made up from the raw reading, so that the gap shows).
-  relativePedal = false;
-  now += obd::Decoder::kPollStaleMs;
-  std::fill(asked.begin(), asked.end(), 0);
-  run(6000);
+  // The pedal: the reading is 14.9 % released and 80 % floored on this car; 15 and below is 0,
+  // 80 (and above) is 100.
+  auto pedalAt = [&](uint8_t raw) {
+    pedal = raw;
+    run(300);
+    int64_t pct;
+    TEST_ASSERT_TRUE(d.valueMilli("pedal_pct", now, pct));
+    return static_cast<int>(pct);
+  };
+  TEST_ASSERT_EQUAL(0, pedalAt(38));        // 14.9 %
+  TEST_ASSERT_EQUAL(0, pedalAt(0));
+  TEST_ASSERT_EQUAL(100000, pedalAt(204));  // 80 %
+  TEST_ASSERT_EQUAL(100000, pedalAt(255));
+  TEST_ASSERT_INT_WITHIN(700, 50000, pedalAt(121));  // 47.5 %, half way
+  TEST_ASSERT_TRUE(d.valueMilli("pedal_raw_pct", now, v));
+  TEST_ASSERT_EQUAL(47450, v);
+
+  // The fuel flow comes from the air and lambda, whatever the ECU's own figure says.
+  const char* src = nullptr;
+  TEST_ASSERT_TRUE(d.fuelFlowMilli(now, v, &src));
+  TEST_ASSERT_EQUAL(6574, v);
+  TEST_ASSERT_EQUAL_STRING("maf", src);
+  fuelRate = 1;
+  run(3000);
+  TEST_ASSERT_TRUE(d.fuelFlowMilli(now, v, &src));
+  TEST_ASSERT_EQUAL(6574, v);
+  // An air flow that reads zero (or is refused): the ECU's own figure.
+  fuelRate = 0;
+  airFlow = 1;
+  run(3000);
+  TEST_ASSERT_TRUE(d.fuelFlowMilli(now, v, &src));
+  TEST_ASSERT_EQUAL(9600, v);
+  TEST_ASSERT_EQUAL_STRING("ecu", src);
+  airFlow = 2;
+  run(3000);
+  TEST_ASSERT_TRUE(d.fuelFlowMilli(now, v, &src));
+  TEST_ASSERT_EQUAL(9600, v);
+  // Neither: estimated from the manifold pressure, the engine speed and the intake temperature.
+  // 180 kPa * 1.984 L * 3000 / 120 * 0.9 / (0.287 * 303 K) = 92.4 g/s, so 30.4 L/h.
+  for (int ecu = 1; ecu <= 2; ecu++) {
+    for (int air = 1; air <= 2; air++) {
+      fuelRate = ecu;
+      airFlow = air;
+      run(3000);
+      TEST_ASSERT_TRUE(d.fuelFlowMilli(now, v, &src));
+      TEST_ASSERT_INT_WITHIN(10, 30373, v);
+      TEST_ASSERT_EQUAL_STRING("map", src);
+    }
+  }
   TEST_ASSERT_GREATER_THAN(0, d.toJson(now, 7, 14100, json, sizeof(json)));
-  TEST_ASSERT_NULL(strstr(json, "\"pedal_pct\""));
-  TEST_ASSERT_NOT_NULL(strstr(json, "\"pedal_raw_pct\":50.2,"));
-  TEST_ASSERT_LESS_THAN(8, asked[0x5A]);
+  TEST_ASSERT_NOT_NULL(strstr(json, "\"fuel_lph\":30.37,\"fuel_src\":\"map\""));
+  TEST_ASSERT_NULL(strstr(json, "\"maf_gps\""));
 
   // The ECU goes quiet (ignition off): nothing is answering any more, and the asking thins out.
   CanFrame tx;
   int sent = 0;
   for (const uint32_t end = now + 10000; now < end; now++) sent += d.nextRequest(now, tx);
   TEST_ASSERT_FALSE(d.answering(now));
-  TEST_ASSERT_LESS_THAN(70, sent);  // 12 values, up to three tries each, then one each every 5 s
+  TEST_ASSERT_LESS_THAN(70, sent);  // 11 values, up to three tries each, then one each every 5 s
 }
 
 // Fuel used, distance and fuel economy from the flow and the speed.

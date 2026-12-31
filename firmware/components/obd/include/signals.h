@@ -40,6 +40,11 @@ struct Poll {
   int32_t offsetMilli;
   uint8_t decimals;
   uint16_t periodMs;   // how often to ask
+  // Optional: the same reading again under this name, stretched so that zeroMilli becomes 0 and
+  // fullMilli becomes 100 (and kept within 0-100). For a pedal sensor that does not use the
+  // whole range.
+  const char* scaledKey = nullptr;
+  int32_t zeroMilli = 0, fullMilli = 0;
 };
 
 struct Profile {
@@ -52,6 +57,10 @@ struct Profile {
   const Poll* polls = nullptr;
   size_t pollCount = 0;
   uint32_t reqId = 0, respId = 0;
+  // Optional, for working out the air (and from it the fuel) from the manifold pressure when
+  // the ECU gives no air flow: the engine's displacement and how well it fills (percent).
+  uint16_t displacementMl = 0;
+  uint8_t fillPct = 0;
 };
 
 extern const Profile kProfiles[];
@@ -84,13 +93,18 @@ class Decoder {
   bool nextRequest(uint32_t nowMs, CanFrame& out);
   void onTxFailed(uint32_t nowMs);
   bool valueMilli(const char* key, uint32_t nowMs, int64_t& out) const;
-  // Fuel flow in thousandths of L/h as it is right now (not smoothed): the ECU's own figure
-  // (a poll named fuel_lph_ecu) if it gives one, else worked out from maf_gps and lambda.
+  // Fuel flow in thousandths of L/h as it is right now (not smoothed), from the first of these
+  // that gives more than nothing; `src` says which:
+  //   "maf": maf_gps and lambda
+  //   "ecu": the ECU's own figure (a poll named fuel_lph_ecu)
+  //   "map": an estimate from map_kpa, rpm, intake_c and lambda (needs the profile's displacement)
+  // If all that are there read zero, the flow is zero (from the first of them).
   // False when the profile has no such values or they are not fresh.
-  bool fuelFlowMilli(uint32_t nowMs, int64_t& out) const;
+  bool fuelFlowMilli(uint32_t nowMs, int64_t& out, const char** src = nullptr) const;
   // {"type":"obd","seq":..,"proto":"can11/500","car":"mazda-nc","rpm":3250,...}
   // With a fuel flow: "fuel_lph" as it is right now, or, given a meter, "fuel_lph_raw" as it is
-  // right now and the meter's smoothed "fuel_lph", totals and fuel economy.
+  // right now and the meter's smoothed "fuel_lph", totals and fuel economy. "fuel_src" says
+  // where the flow comes from (see fuelFlowMilli).
   // Returns the length, or 0 if the buffer is too small.
   size_t toJson(uint32_t nowMs, uint32_t seq, int battMv, char* buf, size_t size,
                 const FuelMeter* meter = nullptr) const;
@@ -111,6 +125,7 @@ class Decoder {
   };
   int64_t milli(size_t i) const;
   int64_t pollMilli(size_t i) const;
+  int64_t scaledMilli(size_t i) const;
   bool pollFresh(size_t i, uint32_t nowMs) const;
   void pollDone(uint32_t nowMs, bool answered);
   const Profile& profile_;
