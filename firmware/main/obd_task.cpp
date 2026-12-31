@@ -296,7 +296,12 @@ static void runSurvey() {
 // With a profile: listens and sends the decoded values every kProfileSendMs; asks for the
 // profile's polled values, if it has any. Returns when the profile changes, a survey is asked
 // for, or the controller needs a fresh start.
-static void follow(const obd::Profile& p) {
+// A profile that is polls only (nothing to listen to) asks from the start, and also returns when
+// the ECU has not answered for kAskQuietMs. The result is whether values were read at all.
+static bool follow(const obd::Profile& p) {
+  static constexpr uint32_t kAskQuietMs = 3000;
+  const bool askOnly = p.count == 0;
+  bool everAlive = false;
   static uint8_t txData[8];
   static twai_frame_t txFrame;
   const uint32_t mark = interrupts;
@@ -304,8 +309,8 @@ static void follow(const obd::Profile& p) {
   // Starts unable to transmit (not even acknowledgements or error frames). A profile with polls
   // switches to a transmitting controller once the car's frames are being received, and back
   // when they stop.
-  twai_node_handle_t node = openNode(p.bitrate, true);
-  bool canSend = false;
+  twai_node_handle_t node = openNode(p.bitrate, !askOnly);
+  bool canSend = askOnly;
   uint32_t freshAt = nowMs();
   uint32_t sentAt = nowMs();
   uint32_t errors0 = busErrors, checkedAt = sentAt;
@@ -313,7 +318,7 @@ static void follow(const obd::Profile& p) {
   bool txBusy = false, restart = false;
   uint32_t txAt = 0;
   ESP_LOGI(TAG, "following %s (%s), %s", p.name, p.title,
-           p.pollCount ? "listening and asking for a few values" : "listen only");
+           askOnly ? "asking for everything" : p.pollCount ? "listening and asking for a few values" : "listen only");
   while (interrupts == mark && !restart) {
     Event ev;
     if (xQueueReceive(events, &ev, pdMS_TO_TICKS(p.pollCount ? 10 : kProfileSendMs)) == pdTRUE) {
@@ -340,9 +345,14 @@ static void follow(const obd::Profile& p) {
     const uint32_t now = nowMs();
     // Ask only while the car's own frames are coming in: nothing is sent to a sleeping car or
     // onto a bus at another bitrate.
-    const bool fresh = decoder.fresh(now);
-    if (fresh) freshAt = now;
-    if (p.pollCount && !txBusy && (canSend ? now - freshAt > 2000 : fresh)) {
+    const bool alive = askOnly ? decoder.answering(now) : decoder.fresh(now);
+    const bool fresh = askOnly || alive;  // may ask
+    if (alive) {
+      freshAt = now;
+      everAlive = true;
+    }
+    if (askOnly && now - freshAt > kAskQuietMs) break;  // the caller waits before trying again
+    if (!askOnly && p.pollCount && !txBusy && (canSend ? now - freshAt > 2000 : fresh)) {
       canSend = !canSend;
       closeNode(node);
       node = openNode(p.bitrate, !canSend);
@@ -371,7 +381,7 @@ static void follow(const obd::Profile& p) {
     sentAt = now;
     readBatt();
     if (fuelResetAsked.exchange(false)) fuelMeter.reset();
-    if (decoder.fresh(now)) {
+    if (alive) {
       static char json[768];
       int64_t flow = 0, speed = 0;
       const bool haveFlow = decoder.fuelFlowMilli(now, flow);
@@ -387,9 +397,10 @@ static void follow(const obd::Profile& p) {
       setState(app::ObdState::Running);
       wrongBitrate = false;
     } else {
-      // Bus errors with none of the profile's frames: most likely another bitrate.
+      // Bus errors with none of the profile's frames: most likely another bitrate. Not when
+      // only asking: requests nobody acknowledges are errors too, and say nothing of the kind.
       if (now - checkedAt >= 1000) {
-        wrongBitrate = busErrors - errors0 > 10;
+        wrongBitrate = !askOnly && busErrors - errors0 > 10;
         errors0 = busErrors;
         checkedAt = now;
       }
@@ -397,6 +408,7 @@ static void follow(const obd::Profile& p) {
     }
   }
   closeNode(node);
+  return everAlive;
 }
 
 // Polls until the engine gives up (nobody answers, or the ECU went away).
@@ -504,15 +516,18 @@ static void obdTask(void*) {
     if (surveyRequested.exchange(false)) runSurvey();
     setState(app::ObdState::Listening);
     readBatt();
-    if (const obd::Profile* p = profile) {
+    const obd::Profile* p = profile;
+    if (p && p->count) {
       follow(*p);
       continue;
     }
+    // Everything has to be asked for (no profile, or one that is polls only): check the bus
+    // first, and back off when nothing answers.
     const uint32_t mark = interrupts;
     const Bus bus = listen();
     if (bus == Bus::WrongBitrate) {
       setState(app::ObdState::WrongBitrate);
-    } else if (poll()) {
+    } else if (p ? follow(*p) : poll()) {
       retryMs = kRetryMinMs;  // it was there a moment ago: look again soon
       continue;
     } else {
@@ -544,7 +559,7 @@ const char* app::carSet(const char* name) {
 void app::carList() {
   for (size_t i = 0; i < obd::kProfileCount; i++) {
     app::reply("CAR %s\t%s\t%lu bit/s\t%u values", obd::kProfiles[i].name, obd::kProfiles[i].title,
-           static_cast<unsigned long>(obd::kProfiles[i].bitrate), static_cast<unsigned>(obd::kProfiles[i].count));
+           static_cast<unsigned long>(obd::kProfiles[i].bitrate), static_cast<unsigned>(obd::kProfiles[i].count + obd::kProfiles[i].pollCount));
   }
 }
 

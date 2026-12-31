@@ -1,8 +1,10 @@
 // Values a car broadcasts on its CAN bus by itself (no request needed), described per car as a
 // table: which frame, which bytes, how to scale. Reading them needs no transmission at all, and
 // they come far more often than OBD-II polling can ask (100 times a second on the cars below).
-// A profile may add a few values the car does not broadcast, asked for one at a time from one
-// ECU (`polls`); only then does the dongle transmit while following a profile.
+// A profile may add values the car does not broadcast, asked for one at a time from one ECU
+// (`polls`); only then does the dongle transmit while following a profile. A profile may also be
+// polls only: for cars whose diagnostic socket carries no broadcast frames at all (a gateway
+// sits in between, as in the VW group's cars), everything has to be asked for.
 // No I/O here; unit-tested on the host.
 #pragma once
 
@@ -69,18 +71,22 @@ class Decoder {
   static constexpr uint32_t kPollTimeoutMs = 100;
   // A poll the ECU refuses (or does not answer) is asked again only after this.
   static constexpr uint32_t kPollBackoffMs = 5000;
-  static constexpr size_t kMaxPolls = 8;
+  static constexpr size_t kMaxPolls = 12;
 
   explicit Decoder(const Profile& p) : profile_(p) {}
   void onFrame(const CanFrame& f, uint32_t nowMs);
   // True if at least one broadcast value is fresh (the car is awake, and the bitrate is right).
   bool fresh(uint32_t nowMs) const;
-  // Polls: true and fills `out` when a request should be sent now. Call only while fresh().
+  // True if at least one polled value is fresh (the ECU is answering).
+  bool answering(uint32_t nowMs) const;
+  // Polls: true and fills `out` when a request should be sent now. For a profile with broadcast
+  // values, call only while fresh().
   bool nextRequest(uint32_t nowMs, CanFrame& out);
   void onTxFailed(uint32_t nowMs);
   bool valueMilli(const char* key, uint32_t nowMs, int64_t& out) const;
-  // Fuel flow in thousandths of L/h, worked out from maf_gps and lambda as they are right now
-  // (not smoothed). False when the profile has no such values or they are not fresh.
+  // Fuel flow in thousandths of L/h as it is right now (not smoothed): the ECU's own figure
+  // (a poll named fuel_lph_ecu) if it gives one, else worked out from maf_gps and lambda.
+  // False when the profile has no such values or they are not fresh.
   bool fuelFlowMilli(uint32_t nowMs, int64_t& out) const;
   // {"type":"obd","seq":..,"proto":"can11/500","car":"mazda-nc","rpm":3250,...}
   // With a fuel flow: "fuel_lph" as it is right now, or, given a meter, "fuel_lph_raw" as it is

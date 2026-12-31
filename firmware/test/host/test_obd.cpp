@@ -511,6 +511,93 @@ static void test_profile_polls() {
   TEST_ASSERT_TRUE(d.nextRequest(now + 1, tx));
 }
 
+// A profile that is polls only (VW Golf 7 GTI: nothing is broadcast on the diagnostic socket).
+static void test_profile_polls_only() {
+  const obd::Profile* p = obd::findProfile("vw-golf7-gti");
+  TEST_ASSERT_NOT_NULL(p);
+  TEST_ASSERT_EQUAL(0, p->count);
+  TEST_ASSERT_TRUE(obd::profileWants(*p, 0x7E8));
+  TEST_ASSERT_FALSE(obd::profileWants(*p, 0x201));
+  obd::Decoder d(*p);
+  uint32_t now = 1000;
+  TEST_ASSERT_FALSE(d.fresh(now));
+  TEST_ASSERT_FALSE(d.answering(now));
+
+  // An ECU that answers after 8 ms: 3000 rpm, pedal 50.2 %, 72 km/h, 180 kPa, 20 g/s, lambda 1,
+  // 9.6 L/h, 90 / 100 / 30 degrees. It does not know PID 5A.
+  std::vector<int> asked(256, 0);
+  bool fuelRate = true;
+  auto run = [&](uint32_t ms) {
+    CanFrame tx;
+    uint32_t answerAt = 0;
+    CanFrame answer;
+    bool pendingAnswer = false;
+    for (const uint32_t end = now + ms; now < end; now++) {
+      if (pendingAnswer && now >= answerAt) {
+        d.onFrame(answer, now);
+        pendingAnswer = false;
+      }
+      if (!d.nextRequest(now, tx)) continue;
+      TEST_ASSERT_EQUAL_HEX32(0x7E0, tx.id);
+      TEST_ASSERT_EQUAL_HEX8(0x02, tx.data[0]);
+      TEST_ASSERT_EQUAL_HEX8(0x01, tx.data[1]);
+      const uint8_t pid = tx.data[2];
+      asked[pid]++;
+      std::vector<uint8_t> a;
+      switch (pid) {
+        case 0x0C: a = {0x04, 0x41, pid, 0x2E, 0xE0}; break;
+        case 0x49: a = {0x03, 0x41, pid, 0x80}; break;
+        case 0x11: a = {0x03, 0x41, pid, 0x40}; break;
+        case 0x0D: a = {0x03, 0x41, pid, 72}; break;
+        case 0x0B: a = {0x03, 0x41, pid, 180}; break;
+        case 0x10: a = {0x04, 0x41, pid, 0x07, 0xD0}; break;
+        case 0x34: a = {0x06, 0x41, pid, 0x80, 0x00, 0x80, 0x00}; break;
+        case 0x5E: if (fuelRate) a = {0x04, 0x41, pid, 0x00, 0xC0}; else a = {0x03, 0x7F, 0x01, 0x12}; break;
+        case 0x05: a = {0x03, 0x41, pid, 130}; break;
+        case 0x5C: a = {0x03, 0x41, pid, 140}; break;
+        case 0x0F: a = {0x03, 0x41, pid, 70}; break;
+        default: a = {0x03, 0x7F, 0x01, 0x12}; break;  // sub-function not supported
+      }
+      answer = frame(0x7E8, false, a);
+      answerAt = now + 8;
+      pendingAnswer = true;
+    }
+  };
+  run(3000);
+  TEST_ASSERT_TRUE(d.answering(now));
+  TEST_ASSERT_FALSE(d.fresh(now));  // there is nothing broadcast to be fresh
+  // The fast ones are asked for the most, the refused one hardly at all.
+  TEST_ASSERT_GREATER_THAN(40, asked[0x0C]);
+  TEST_ASSERT_GREATER_THAN(40, asked[0x49]);
+  TEST_ASSERT_GREATER_THAN(asked[0x0D], asked[0x0C]);
+  TEST_ASSERT_INT_WITHIN(1, 3, asked[0x05]);
+  TEST_ASSERT_LESS_THAN(5, asked[0x5A]);
+  char json[768];
+  TEST_ASSERT_GREATER_THAN(0, d.toJson(now, 7, 14100, json, sizeof(json)));
+  TEST_ASSERT_EQUAL_STRING(
+      "{\"type\":\"obd\",\"seq\":7,\"proto\":\"can11/500\",\"car\":\"vw-golf7-gti\",\"rpm\":3000,\"pedal_pct\":50.2,"
+      "\"throttle_pct\":25.1,\"speed_kmh\":72,\"map_kpa\":180,\"maf_gps\":20.00,\"lambda\":1.000,\"fuel_lph_ecu\":9.60,"
+      "\"coolant_c\":90,\"oil_c\":100,\"intake_c\":30,\"fuel_lph\":9.60,\"batt_v\":14.1}",
+      json);
+  // The fuel flow is the ECU's own figure; without it, worked out from the air and lambda.
+  int64_t v;
+  TEST_ASSERT_TRUE(d.fuelFlowMilli(now, v));
+  TEST_ASSERT_EQUAL(9600, v);
+  TEST_ASSERT_TRUE(d.valueMilli("speed_kmh", now, v));
+  TEST_ASSERT_EQUAL(72000, v);
+  fuelRate = false;
+  run(3000);
+  TEST_ASSERT_TRUE(d.fuelFlowMilli(now, v));
+  TEST_ASSERT_EQUAL(6574, v);
+
+  // The ECU goes quiet (ignition off): nothing is answering any more, and the asking thins out.
+  CanFrame tx;
+  int sent = 0;
+  for (const uint32_t end = now + 10000; now < end; now++) sent += d.nextRequest(now, tx);
+  TEST_ASSERT_FALSE(d.answering(now));
+  TEST_ASSERT_LESS_THAN(70, sent);  // 12 values, three tries each, then one each every 5 s
+}
+
 // Fuel used, distance and fuel economy from the flow and the speed.
 static void test_fuel_meter() {
   obd::FuelMeter m;
@@ -647,6 +734,7 @@ int main() {
   RUN_TEST(test_profile_mazda_nc);
   RUN_TEST(test_signal_kinds);
   RUN_TEST(test_profile_polls);
+  RUN_TEST(test_profile_polls_only);
   RUN_TEST(test_fuel_meter);
   RUN_TEST(test_profiles_fit);
   return UNITY_END();

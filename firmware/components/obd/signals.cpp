@@ -31,9 +31,37 @@ static const Poll kMazdaNcPolls[] = {
     {"lambda", 0x01, 0x34, 2, 1, 32768, 0, 3, 200},    // actual equivalence ratio (wide-band sensor)
 };
 
+// VW Golf 7 / 7.5 GTI (MQB, EA888 gen 3, 2013-2020). The diagnostic socket sits behind the
+// gateway (J533) and carries none of the car's own frames, so nothing can be listened to:
+// everything is asked from the engine ECU (7E0 / 7E8), with standard OBD-II PIDs (service 01)
+// whose scaling the standard fixes. Which of them this ECU answers is not checked on a car; one
+// it refuses is simply left out (and asked again only now and then).
+//  - pedal_pct is PID 49 ("accelerator pedal position D"): on many cars it does not span 0-100
+//    (idle around 15 %, floored around 80 %). pedal_rel_pct (PID 5A) spans 0-100 where supported.
+//  - fuel_lph_ecu is PID 5E, the ECU's own fuel rate; fuel_lph uses it, or maf_gps and lambda.
+//  - map_kpa is the absolute manifold pressure: boost is map_kpa minus the air pressure (~100).
+// The periods ask for about 80 answers a second, about what one ECU gives; when it is slower,
+// the values wait their turn (the one overdue the longest goes first).
+static const Poll kVwGolf7GtiPolls[] = {
+    {"rpm", 0x01, 0x0C, 2, 1, 4, 0, 0, 50},
+    {"pedal_pct", 0x01, 0x49, 1, 100, 255, 0, 1, 50},
+    {"pedal_rel_pct", 0x01, 0x5A, 1, 100, 255, 0, 1, 200},
+    {"throttle_pct", 0x01, 0x11, 1, 100, 255, 0, 1, 200},
+    {"speed_kmh", 0x01, 0x0D, 1, 1, 1, 0, 0, 200},
+    {"map_kpa", 0x01, 0x0B, 1, 1, 1, 0, 0, 200},
+    {"maf_gps", 0x01, 0x10, 2, 1, 100, 0, 2, 100},
+    {"lambda", 0x01, 0x34, 2, 1, 32768, 0, 3, 200},
+    {"fuel_lph_ecu", 0x01, 0x5E, 2, 1, 20, 0, 2, 500},
+    {"coolant_c", 0x01, 0x05, 1, 1, 1, -40000, 0, 1000},
+    {"oil_c", 0x01, 0x5C, 1, 1, 1, -40000, 0, 2000},
+    {"intake_c", 0x01, 0x0F, 1, 1, 1, -40000, 0, 2000},
+};
+
 const Profile kProfiles[] = {
     {"mazda-nc", "Mazda MX-5 / Roadster NC", 500000, kMazdaNc, sizeof(kMazdaNc) / sizeof(kMazdaNc[0]),
      kMazdaNcPolls, sizeof(kMazdaNcPolls) / sizeof(kMazdaNcPolls[0]), 0x7E0, 0x7E8},
+    {"vw-golf7-gti", "VW Golf 7 / 7.5 GTI (MQB)", 500000, nullptr, 0,
+     kVwGolf7GtiPolls, sizeof(kVwGolf7GtiPolls) / sizeof(kVwGolf7GtiPolls[0]), 0x7E0, 0x7E8},
 };
 const size_t kProfileCount = sizeof(kProfiles) / sizeof(kProfiles[0]);
 
@@ -166,6 +194,13 @@ bool Decoder::fresh(uint32_t nowMs) const {
   return false;
 }
 
+bool Decoder::answering(uint32_t nowMs) const {
+  for (size_t i = 0; i < profile_.pollCount && i < kMaxPolls; i++) {
+    if (pollFresh(i, nowMs)) return true;
+  }
+  return false;
+}
+
 bool Decoder::valueMilli(const char* key, uint32_t nowMs, int64_t& out) const {
   for (size_t i = 0; i < profile_.count && i < kMaxSignals; i++) {
     if (strcmp(profile_.signals[i].key, key) != 0) continue;
@@ -188,6 +223,10 @@ bool Decoder::fuelFlowMilli(uint32_t nowMs, int64_t& out) const {
   int64_t maf = -1, lambda = -1;
   for (size_t i = 0; i < profile_.pollCount && i < kMaxPolls; i++) {
     if (!pollFresh(i, nowMs)) continue;
+    if (strcmp(profile_.polls[i].key, "fuel_lph_ecu") == 0) {
+      out = pollMilli(i);
+      return true;
+    }
     if (strcmp(profile_.polls[i].key, "maf_gps") == 0) maf = pollMilli(i);
     if (strcmp(profile_.polls[i].key, "lambda") == 0) lambda = pollMilli(i);
   }
