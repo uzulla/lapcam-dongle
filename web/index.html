@@ -351,6 +351,9 @@ function showStatus(s) {
              : s.wifi_ssid ? `<span class="warn">"${esc(s.wifi_ssid)}" に接続中…</span>`
              : '<span class="warn">登録したネットワークを探しています…</span>';
   if (wifiSsid !== (s.wifi_ssid || '')) { wifiSsid = s.wifi_ssid || ''; showNets(); }
+  // RaceBox の繋がり方が変わったら (固定して切り替わった時など)、一覧を取り直す
+  const rbNow = `${s.ble}\t${s.device || ''}`;
+  if (rbNow !== rbLink) { if (rbLink !== null) command('rb-list').catch(() => {}); rbLink = rbNow; }
   const up = Math.floor(s.uptime_ms / 1000);
   const rows = [
     ['RaceBox', rb + ` <span class="muted">${s.data_packets} 件</span>`],
@@ -478,7 +481,7 @@ function showNets() {
   });
 }
 
-let rbs = null, rbsNext = [];
+let rbs = null, rbsNext = [], rbLink = null;
 function showRbs() {
   const ul = $('rbs');
   ul.innerHTML = '';
@@ -624,7 +627,7 @@ function demoCommand(line) {
   else if (line.startsWith('car-set ')) { demoCar = line.slice(8); say(`OK car ${demoCar}`, 50); }
   else if (line === 'car-clear') { demoCar = ''; say('OK car (none)', 50); }
   else if (line === 'wifi-list') { demoNets.forEach((n, i) => say(`WIFI\t${n.ssid}\t${n.open ? 'open' : 'secured'}${n.ssid === demoPinned ? '\tpinned' : ''}`, 40 + i)); say('OK wifi-list', 60); }
-  else if (line === 'rb-list') { demoRbs.forEach((n, i) => say(`RB\t${n}\t${i ? -71 : -48}\t${[i ? '' : 'connected', n === demoRbPin ? 'pinned' : ''].filter(Boolean).join(',')}`, 40 + i)); say('OK rb-list', 60); }
+  else if (line === 'rb-list') { demoRbs.forEach((n, i) => say(`RB\t${n}\t${i ? -71 : -48}\t${[n === demoRbNow() ? 'connected' : '', n === demoRbPin ? 'pinned' : ''].filter(Boolean).join(',')}`, 40 + i)); say('OK rb-list', 60); }
   else if (line.startsWith('rb-use\t')) { demoRbPin = line.slice(7); say('OK racebox pinned', 30); }
   else if (line === 'rb-auto') { demoRbPin = ''; say('OK racebox auto', 30); }
   else if (line === 'rb-scan') { say('OK looking for RaceBoxes', 30); }
@@ -669,6 +672,7 @@ function demoCommand(line) {
 let demoCar = 'mazda-nc', demoFuelT0 = 0, demoT = 0, demoPinned = '';
 const demoRbs = ['RaceBox Mini 0123456789', 'RaceBox Mini S 2233445566'];
 let demoRbPin = '';
+const demoRbNow = () => demoRbPin || demoRbs[0];   // 固定すると、そちらに繋ぎ替わったことにする
 const demoFlip = { vflip: false, hflip: false };
 let demoNets = [{ ssid: 'HomeAP', open: false }, { ssid: 'lapcam-pit', open: false }, { ssid: 'TrackGuest', open: true }];
 if (demo) {
@@ -695,13 +699,13 @@ if (demo) {
   }, 200);
   setInterval(() => {
     const t = (performance.now() - t0) / 1000;
-    onMessage('r', JSON.stringify({ type: 'racebox', device: 'RaceBox Mini 0123456789', time: new Date().toISOString(), fix: 3, fix_ok: true, sats: 11,
+    onMessage('r', JSON.stringify({ type: 'racebox', device: demoRbNow(), time: new Date().toISOString(), fix: 3, fix_ok: true, sats: 11,
       lat: 35.6812 + t * 1e-5, lon: 139.7671, latlon_valid: true, h_acc_m: 0.9, speed_mps: 25 + 10 * Math.sin(t / 2), heading_deg: (t * 10) % 360,
       heading_valid: true, battery: { percent: 89, charging: false }, g: { x: 0.3 * Math.cos(t / 2), y: 0.8 * Math.sin(t / 3), z: 0.98 },
       gyro_dps: { x: 0.2, y: -0.4, z: 12 * Math.sin(t / 3) } }));
   }, 500);
   setInterval(() => {
-    onMessage('s', JSON.stringify({ type: 'status', uptime_ms: Math.round(performance.now() - t0) + 754000, ble: 'connected', device: 'RaceBox Mini 0123456789',
+    onMessage('s', JSON.stringify({ type: 'status', uptime_ms: Math.round(performance.now() - t0) + 754000, ble: 'connected', device: demoRbNow(),
       data_packets: seq * 5, udp_errors: 0, wifi_configured: true, wifi_ssid: 'lapcam-pit', wifi_rssi: -58, ip: '192.168.11.38', free_heap: 66800,
       obd: { state: 'running', car: demoCar, ecu: demoCar ? '0' : '7E8', can_frames: seq * 204, bus_errors: 0, messages: seq * 5, batt_mv: 14100 } }));
   }, 1000);
