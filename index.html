@@ -114,7 +114,7 @@
 
 <section>
   <h2>車種</h2>
-  <p class="muted" style="margin:0 0 8px;font-size:14px">車種を選ぶと、車が自分で流している CAN フレームを聞いて値を取ります（車が流していない値だけ、少数を問い合わせます）。選ばなければ全部を OBD-II の問い合わせで取ります。</p>
+  <p class="muted" style="margin:0 0 8px;font-size:14px">車種を選ぶと、その車に合わせた取り方をします（車が自分で流している CAN フレームを聞く、流していない値は問い合わせる。Golf のように何も流れてこない車は、決まった値を速く問い合わせます）。選ばなければ、標準の OBD-II の問い合わせで取れるものを一通り取ります。</p>
   <div class="row">
     <select id="car_sel" style="flex:1;min-width:12em"><option value="">（なし: OBD-II の問い合わせ）</option></select>
     <button id="car_set" class="primary" disabled>設定</button>
@@ -364,7 +364,7 @@ const CAR_LABELS = {
   coolant_c: ['水温', '°C'], intake_c: ['吸気温', '°C'], oil_c: ['油温', '°C'], map_kpa: ['吸気圧', 'kPa'],
   maf_gps: ['吸入空気量', 'g/s'], timing_deg: ['点火時期', '°'], fuel_pct: ['燃料', '%'], baro_kpa: ['大気圧', 'kPa'],
   ecu_v: ['ECU 電圧', 'V'], ambient_c: ['外気温', '°C'], batt_v: ['電源電圧', 'V'],
-  lambda: ['空燃比 λ', ''], fuel_lph_raw: ['燃料流量（平滑化前）', 'L/h'], fuel_l: ['燃料の積算', 'L'], trip_km: ['積算距離', 'km'],
+  lambda: ['空燃比 λ', ''], pedal_rel_pct: ['アクセル（相対）', '%'], fuel_lph_ecu: ['燃料流量（ECU の値）', 'L/h'], fuel_lph_raw: ['燃料流量（平滑化前）', 'L/h'], fuel_l: ['燃料の積算', 'L'], trip_km: ['積算距離', 'km'],
   km_per_l: ['平均燃費', 'km/L'], fuel_l_1m: ['直近 1 分の消費', 'L/min'], fuel_l_1h: ['直近 1 時間の消費', 'L/h'],
 };
 const CAR_BIG = ['rpm', 'speed_kmh'];
