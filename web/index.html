@@ -201,7 +201,7 @@ function gatt(fn) {
 
 $('connect').onclick = async () => {
   try {
-    device = await navigator.bluetooth.requestDevice({ filters: [{ namePrefix: 'Lapcam-Dongle' }, { services: [SVC] }], optionalServices: [SVC] });
+    device = await navigator.bluetooth.requestDevice({ filters: [{ namePrefix: 'Lapcam-Dongle-' }], optionalServices: [SVC] });   // 名前だけで絞る: 設定サービスの UUID は esp32-racebox 系の機器 (logbox) と同じなので、UUID で絞るとそれらも出てしまう
     device.addEventListener('gattserverdisconnected', () => { log('切断されました'); setConnected(false); ch = {}; });
     log(`接続中: ${device.name}`);
     const server = await device.gatt.connect();
