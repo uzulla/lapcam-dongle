@@ -442,6 +442,54 @@ static const uint16_t kConnItvlMax = BLE_GAP_CONN_ITVL_MS(15);
 // three rejections). We accept its request and then settle on this value.
 static uint16_t peerItvlMin = kConnItvlMin;
 
+// Which RaceBox: normally the first one heard. `rb-use` pins one by its name (the name carries
+// the serial number, "RaceBox Mini 1254301304"); then only that one is connected to, however
+// long it takes to show up. The pin is kept in NVS; `rb-auto` removes it.
+// The RaceBoxes heard while scanning are remembered for a while, for `rb-list`. There is no
+// scanning while one is connected, so `rb-scan` drops the link and only listens for a few
+// seconds before connecting again.
+struct SeenRacebox {
+  char name[40];
+  int8_t rssi;
+  int64_t atUs;
+};
+static constexpr int kMaxSeenRb = 6;
+static constexpr int64_t kSeenRbKeepUs = 60 * 1000000LL;
+static constexpr int64_t kRbLookUs = 4 * 1000000LL;
+static SemaphoreHandle_t rbLock;
+static SeenRacebox seenRb[kMaxSeenRb];
+static char pinnedRb[sizeof(SeenRacebox::name)];
+static std::atomic<int64_t> rbLookUntilUs{0};
+
+static void loadRaceboxPin() {
+  nvs_handle_t h;
+  if (nvs_open("rb", NVS_READONLY, &h) != ESP_OK) return;
+  size_t len = sizeof(pinnedRb);
+  if (nvs_get_str(h, "name", pinnedRb, &len) != ESP_OK) pinnedRb[0] = '\0';
+  nvs_close(h);
+  if (pinnedRb[0]) ESP_LOGI(TAG, "RaceBox pinned: %s", pinnedRb);
+}
+
+// Remembers a RaceBox that was just heard; true if this one may be connected to.
+static bool noteRacebox(const char* name, int8_t rssi) {
+  const int64_t now = esp_timer_get_time();
+  xSemaphoreTake(rbLock, portMAX_DELAY);
+  int slot = 0;
+  for (int i = 0; i < kMaxSeenRb; i++) {
+    if (strcmp(seenRb[i].name, name) == 0) {
+      slot = i;
+      break;
+    }
+    if (seenRb[i].atUs < seenRb[slot].atUs) slot = i;  // else the oldest (or an empty one)
+  }
+  strlcpy(seenRb[slot].name, name, sizeof(seenRb[slot].name));
+  seenRb[slot].rssi = rssi;
+  seenRb[slot].atUs = now;
+  const bool wanted = !pinnedRb[0] || strcmp(pinnedRb, name) == 0;
+  xSemaphoreGive(rbLock);
+  return wanted && now >= rbLookUntilUs;
+}
+
 static void startScan() {
   bleState = BleState::Scanning;
   ble_gap_disc_params params = {};
@@ -553,6 +601,7 @@ static void onDiscovery(const ble_gap_disc_desc& disc) {
   name[len] = '\0';
   const std::string_view sv(name);
   if (!sv.starts_with("RaceBox ") || sv.find(CONFIG_DONGLE_RACEBOX_NAME_FILTER) == sv.npos) return;
+  if (!noteRacebox(name, disc.rssi)) return;
 
   bleState = BleState::Connecting;
   ble_gap_disc_cancel();
@@ -737,6 +786,10 @@ static size_t statusJson(char* buf, size_t size) {
   char ssid[sizeof(wifiSsid) * 6];
   racebox::jsonEscape(state == BleState::Scanning ? "" : targetName, device, sizeof(device));
   racebox::jsonEscape(wifiSsid, ssid, sizeof(ssid));
+  char pin[sizeof(pinnedRb) * 6];
+  xSemaphoreTake(rbLock, portMAX_DELAY);
+  racebox::jsonEscape(pinnedRb, pin, sizeof(pin));
+  xSemaphoreGive(rbLock);
   const bool connected = broadcastAddr != 0;
   char ip[24] = "null";
   esp_netif_ip_info_t info = {};
@@ -745,9 +798,9 @@ static size_t statusJson(char* buf, size_t size) {
     snprintf(ip, sizeof(ip), "\"" IPSTR "\"", IP2STR(&info.ip));
   }
   const int n = snprintf(buf, size,
-                         "{\"racebox\":\"%s\",\"racebox_device\":\"%s\",\"obd\":\"%s\","
+                         "{\"racebox\":\"%s\",\"racebox_device\":\"%s\",\"racebox_pin\":\"%s\",\"obd\":\"%s\","
                          "\"wifi_ssid\":\"%s\",\"wifi_connected\":%s,\"ip\":%s}",
-                         kStates[static_cast<int>(state)], device, app::obdStateName(app::obdStatus().state), ssid,
+                         kStates[static_cast<int>(state)], device, pin, app::obdStateName(app::obdStatus().state), ssid,
                          connected ? "true" : "false", ip);
   return n > 0 && static_cast<size_t>(n) < size ? n : 0;
 }
@@ -988,6 +1041,10 @@ static void dataTask(void*) {
 //   wifi-clear                           forget all networks
 //   wifi-list                            saved networks in priority order, one "WIFI<TAB>ssid<TAB>open|secured" line each
 //   ble-disconnect                       drop the BLE link (it reconnects by itself)
+//   rb-list                              the RaceBoxes heard lately: "RB<TAB>name<TAB>rssi<TAB>flags" lines
+//   rb-use<TAB><name>                    connect to this RaceBox only (kept in NVS)
+//   rb-auto                              any RaceBox will do again (stays on the current one)
+//   rb-scan                              drop the RaceBox link and listen for 4 s, to fill rb-list
 //   car-list                             car profiles in this firmware
 //   car-set <name>                       use a car profile: only listen to the car's own frames
 //   car-clear                            no profile: OBD-II polling
@@ -997,8 +1054,79 @@ static void dataTask(void*) {
 //   cam-shot <ip>                                      a small still picture, to the phone
 //   can-survey                           list the CAN ids on the bus (listens for 3 s)
 
+// Leaves the RaceBox that is connected (or being connected to); scanning starts again by itself.
+static void leaveRacebox() {
+  const BleState state = bleState;
+  if (state == BleState::Connected) disconnect();
+  if (state == BleState::Connecting) ble_gap_conn_cancel();
+}
+
+// "" removes the pin. Returns an error message, or nullptr.
+static const char* pinRacebox(const char* name) {
+  if (name[0] && strncmp(name, "RaceBox ", 8) != 0) return "not a RaceBox name";
+  if (strlen(name) >= sizeof(pinnedRb)) return "name too long";
+  nvs_handle_t h;
+  if (nvs_open("rb", NVS_READWRITE, &h) != ESP_OK) return "nvs open failed";
+  esp_err_t err = name[0] ? nvs_set_str(h, "name", name) : nvs_erase_key(h, "name");
+  if (err == ESP_ERR_NVS_NOT_FOUND) err = ESP_OK;
+  if (err == ESP_OK) err = nvs_commit(h);
+  nvs_close(h);
+  if (err != ESP_OK) return "nvs write failed";
+  xSemaphoreTake(rbLock, portMAX_DELAY);
+  strlcpy(pinnedRb, name, sizeof(pinnedRb));
+  xSemaphoreGive(rbLock);
+  if (name[0] && bleState != BleState::Scanning && strcmp(targetName, name) != 0) leaveRacebox();
+  return nullptr;
+}
+
+// One "RB\t<name>\t<rssi or ->\t<flags>" line per RaceBox: those heard in the last minute, the one
+// connected and the pinned one. Flags: "connected", "pinned", joined with a comma.
+static void listRaceboxes() {
+  const int64_t now = esp_timer_get_time();
+  SeenRacebox copy[kMaxSeenRb + 2] = {};
+  char pinned[sizeof(pinnedRb)];
+  xSemaphoreTake(rbLock, portMAX_DELAY);
+  memcpy(copy, seenRb, sizeof(seenRb));
+  strlcpy(pinned, pinnedRb, sizeof(pinned));
+  xSemaphoreGive(rbLock);
+  char current[sizeof(SeenRacebox::name)] = "";
+  if (bleState == BleState::Connected) strlcpy(current, targetName, sizeof(current));
+  int n = kMaxSeenRb;
+  for (const char* extra : {current, pinned}) {
+    bool have = !extra[0];
+    for (int i = 0; i < n && !have; i++) have = strcmp(copy[i].name, extra) == 0;
+    if (!have) strlcpy(copy[n++].name, extra, sizeof(copy[0].name));
+  }
+  for (int i = 0; i < n; i++) {
+    const SeenRacebox& r = copy[i];
+    if (!r.name[0]) continue;
+    const bool isCurrent = current[0] && strcmp(r.name, current) == 0;
+    const bool isPinned = pinned[0] && strcmp(r.name, pinned) == 0;
+    const bool heard = r.atUs != 0 && now - r.atUs < kSeenRbKeepUs;
+    if (!heard && !isCurrent && !isPinned) continue;
+    char rssi[8] = "-";
+    if (heard) snprintf(rssi, sizeof(rssi), "%d", r.rssi);
+    app::reply("RB\t%s\t%s\t%s%s%s", r.name, rssi, isCurrent ? "connected" : "",
+               isCurrent && isPinned ? "," : "", isPinned ? "pinned" : "");
+  }
+}
+
 static void handleCommand(char* line) {
-  if (strncmp(line, "wifi-set\t", 9) == 0) {
+  if (strcmp(line, "rb-list") == 0) {
+    listRaceboxes();
+    app::reply("OK rb-list");
+  } else if (strncmp(line, "rb-use\t", 7) == 0 || strcmp(line, "rb-auto") == 0) {
+    const bool use = line[3] == 'u';
+    if (const char* err = !use ? pinRacebox("") : line[7] ? pinRacebox(line + 7) : "usage: rb-use<TAB>name") {
+      app::reply("ERR %s", err);
+    } else {
+      app::reply(use ? "OK racebox pinned" : "OK racebox auto");
+    }
+  } else if (strcmp(line, "rb-scan") == 0) {
+    rbLookUntilUs = esp_timer_get_time() + kRbLookUs;
+    leaveRacebox();
+    app::reply("OK looking for RaceBoxes");
+  } else if (strncmp(line, "wifi-set\t", 9) == 0) {
     char* ssid = line + 9;
     char* tab = strchr(ssid, '\t');
     if (!tab || tab == ssid) {
@@ -1153,12 +1281,14 @@ static void initLeds() {
 
 extern "C" void app_main() {
   netsLock = xSemaphoreCreateMutex();
+  rbLock = xSemaphoreCreateMutex();
   esp_err_t err = nvs_flash_init();
   if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
     ESP_ERROR_CHECK(nvs_flash_erase());
     err = nvs_flash_init();
   }
   ESP_ERROR_CHECK(err);
+  loadRaceboxPin();
 
   esp_pm_config_t pm = {};
   pm.max_freq_mhz = CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ;
