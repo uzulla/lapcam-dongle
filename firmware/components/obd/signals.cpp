@@ -38,8 +38,8 @@ static const Poll kMazdaNcPolls[] = {
 // it refuses is simply left out (and asked again only now and then).
 //  - pedal_pct is PID 5A, the relative accelerator pedal position (0-100). pedal_raw_pct is
 //    PID 49 ("accelerator pedal position D"), which on this car reads about 15 % released and
-//    about 85 % floored (seen on a Golf 7.5 GTI). If the ECU does not answer 5A, pedal_pct is
-//    the raw reading stretched from 15-85 to 0-100.
+//    about 85 % floored (seen on a Golf 7.5 GTI). Neither is made up from the other: if the ECU
+//    does not answer 5A there is no pedal_pct, so that a wrong setting shows.
 //  - fuel_lph_ecu is PID 5E, the ECU's own fuel rate; fuel_lph uses it, or maf_gps and lambda.
 //  - map_kpa is the absolute manifold pressure: boost is map_kpa minus the air pressure (~100).
 // The periods ask for about 80 answers a second, about what one ECU gives; when it is slower,
@@ -63,7 +63,7 @@ const Profile kProfiles[] = {
     {"mazda-nc", "Mazda MX-5 / Roadster NC", 500000, kMazdaNc, sizeof(kMazdaNc) / sizeof(kMazdaNc[0]),
      kMazdaNcPolls, sizeof(kMazdaNcPolls) / sizeof(kMazdaNcPolls[0]), 0x7E0, 0x7E8},
     {"vw-golf7-gti", "VW Golf 7 / 7.5 GTI (MQB)", 500000, nullptr, 0,
-     kVwGolf7GtiPolls, sizeof(kVwGolf7GtiPolls) / sizeof(kVwGolf7GtiPolls[0]), 0x7E0, 0x7E8, 15000, 85000},
+     kVwGolf7GtiPolls, sizeof(kVwGolf7GtiPolls) / sizeof(kVwGolf7GtiPolls[0]), 0x7E0, 0x7E8},
 };
 const size_t kProfileCount = sizeof(kProfiles) / sizeof(kProfiles[0]);
 
@@ -258,24 +258,6 @@ size_t Decoder::toJson(uint32_t nowMs, uint32_t seq, int battMv, char* buf, size
     if (w <= 0 || static_cast<size_t>(w) >= size - n) return 0;
     n = appendFixed(buf, size, n + w, pollMilli(i), p.decimals);
     if (!n) return 0;
-  }
-  // The pedal from its raw reading, while the ECU does not give the 0-100 one.
-  if (profile_.pedalRawMaxMilli > profile_.pedalRawMinMilli) {
-    int64_t raw = -1;
-    bool have = false;
-    for (size_t i = 0; i < profile_.pollCount && i < kMaxPolls; i++) {
-      if (!pollFresh(i, nowMs)) continue;
-      if (strcmp(profile_.polls[i].key, "pedal_pct") == 0) have = true;
-      if (strcmp(profile_.polls[i].key, "pedal_raw_pct") == 0) raw = pollMilli(i);
-    }
-    if (!have && raw >= 0) {
-      int64_t pct = (raw - profile_.pedalRawMinMilli) * 100000 / (profile_.pedalRawMaxMilli - profile_.pedalRawMinMilli);
-      pct = pct < 0 ? 0 : pct > 100000 ? 100000 : pct;
-      w = snprintf(buf + n, size - n, ",\"pedal_pct\":");
-      if (w <= 0 || static_cast<size_t>(w) >= size - n) return 0;
-      n = appendFixed(buf, size, n + w, pct, 1);
-      if (!n) return 0;
-    }
   }
   int64_t flow;
   if (fuelFlowMilli(nowMs, flow)) {

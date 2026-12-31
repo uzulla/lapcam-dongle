@@ -527,7 +527,6 @@ static void test_profile_polls_only() {
   // 180 kPa, 20 g/s, lambda 1, 9.6 L/h, 90 / 100 / 30 degrees.
   std::vector<int> asked(256, 0);
   bool fuelRate = true, relativePedal = true;
-  uint8_t rawPedal = 0x80;
   auto run = [&](uint32_t ms) {
     CanFrame tx;
     uint32_t answerAt = 0;
@@ -548,7 +547,7 @@ static void test_profile_polls_only() {
       switch (pid) {
         case 0x0C: a = {0x04, 0x41, pid, 0x2E, 0xE0}; break;
         case 0x5A: if (relativePedal) a = {0x03, 0x41, pid, 0x80}; else a = {0x03, 0x7F, 0x01, 0x12}; break;
-        case 0x49: a = {0x03, 0x41, pid, rawPedal}; break;
+        case 0x49: a = {0x03, 0x41, pid, 0x80}; break;
         case 0x11: a = {0x03, 0x41, pid, 0x40}; break;
         case 0x0D: a = {0x03, 0x41, pid, 72}; break;
         case 0x0B: a = {0x03, 0x41, pid, 180}; break;
@@ -591,19 +590,15 @@ static void test_profile_polls_only() {
   TEST_ASSERT_TRUE(d.fuelFlowMilli(now, v));
   TEST_ASSERT_EQUAL(6574, v);
 
-  // An ECU without the 0-100 pedal value: it is hardly asked for any more, and pedal_pct comes
-  // from the raw reading, stretched from 15-85 % to 0-100 %.
+  // An ECU without the 0-100 pedal value: it is hardly asked for any more, and there is no
+  // pedal_pct at all (it is not made up from the raw reading, so that the gap shows).
   relativePedal = false;
   now += obd::Decoder::kPollStaleMs;
   std::fill(asked.begin(), asked.end(), 0);
-  for (const auto& [raw, want] : std::vector<std::pair<uint8_t, const char*>>{
-           {0x80, "\"pedal_raw_pct\":50.2,"}, {0x80, ",\"pedal_pct\":50.3,"}, {38, ",\"pedal_pct\":0.0,"},
-           {20, ",\"pedal_pct\":0.0,"}, {217, ",\"pedal_pct\":100.0,"}, {255, ",\"pedal_pct\":100.0,"}}) {
-    rawPedal = raw;
-    run(2000);
-    TEST_ASSERT_GREATER_THAN(0, d.toJson(now, 7, 14100, json, sizeof(json)));
-    TEST_ASSERT_NOT_NULL_MESSAGE(strstr(json, want), json);
-  }
+  run(6000);
+  TEST_ASSERT_GREATER_THAN(0, d.toJson(now, 7, 14100, json, sizeof(json)));
+  TEST_ASSERT_NULL(strstr(json, "\"pedal_pct\""));
+  TEST_ASSERT_NOT_NULL(strstr(json, "\"pedal_raw_pct\":50.2,"));
   TEST_ASSERT_LESS_THAN(8, asked[0x5A]);
 
   // The ECU goes quiet (ignition off): nothing is answering any more, and the asking thins out.
