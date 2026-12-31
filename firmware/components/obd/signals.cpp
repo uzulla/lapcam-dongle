@@ -44,21 +44,23 @@ static const Poll kMazdaNcPolls[] = {
 //    rate; it is still asked for and shown, but on this car nothing came of it, so it is used
 //    only when there is no air flow. Without either, the air is estimated from map_kpa, rpm and
 //    intake_c (speed-density, 1984 cc filling to 90 %): rough, and marked "fuel_src":"map".
-//  - map_kpa is the absolute manifold pressure: boost is map_kpa minus the air pressure (~100).
-// The periods ask for about 70 answers a second, about what one ECU gives; when it is slower,
+//  - map_kpa is the absolute manifold pressure (the PID tops out at 255) and baro_kpa the air
+//    pressure; the decoder adds boost_kpa, the one minus the other (negative off boost).
+// The periods ask for about 75 answers a second, about what one ECU gives; when it is slower,
 // the values wait their turn (the one overdue the longest goes first).
 static const Poll kVwGolf7GtiPolls[] = {
     {"rpm", 0x01, 0x0C, 2, 1, 4, 0, 0, 50},
     {"pedal_raw_pct", 0x01, 0x49, 1, 100, 255, 0, 1, 50, "pedal_pct", 15000, 80000},
     {"throttle_pct", 0x01, 0x11, 1, 100, 255, 0, 1, 200},
     {"speed_kmh", 0x01, 0x0D, 1, 1, 1, 0, 0, 200},
-    {"map_kpa", 0x01, 0x0B, 1, 1, 1, 0, 0, 200},
+    {"map_kpa", 0x01, 0x0B, 1, 1, 1, 0, 0, 100},
     {"maf_gps", 0x01, 0x10, 2, 1, 100, 0, 2, 100},
     {"lambda", 0x01, 0x34, 2, 1, 32768, 0, 3, 200},
     {"fuel_lph_ecu", 0x01, 0x5E, 2, 1, 20, 0, 2, 500},
     {"coolant_c", 0x01, 0x05, 1, 1, 1, -40000, 0, 1000},
     {"oil_c", 0x01, 0x5C, 1, 1, 1, -40000, 0, 2000},
     {"intake_c", 0x01, 0x0F, 1, 1, 1, -40000, 0, 1000},
+    {"baro_kpa", 0x01, 0x33, 1, 1, 1, 0, 0, 2000},
 };
 
 const Profile kProfiles[] = {
@@ -301,6 +303,13 @@ size_t Decoder::toJson(uint32_t nowMs, uint32_t seq, int battMv, char* buf, size
     w = snprintf(buf + n, size - n, ",\"%s\":", p.scaledKey);
     if (w <= 0 || static_cast<size_t>(w) >= size - n) return 0;
     n = appendFixed(buf, size, n + w, scaledMilli(i), 1);
+    if (!n) return 0;
+  }
+  int64_t map, baro;
+  if (valueMilli("map_kpa", nowMs, map) && valueMilli("baro_kpa", nowMs, baro)) {
+    w = snprintf(buf + n, size - n, ",\"boost_kpa\":");
+    if (w <= 0 || static_cast<size_t>(w) >= size - n) return 0;
+    n = appendFixed(buf, size, n + w, map - baro, 0);
     if (!n) return 0;
   }
   int64_t flow;

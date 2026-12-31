@@ -566,6 +566,7 @@ static void test_profile_polls_only() {
         case 0x05: a = {0x03, 0x41, pid, 130}; break;
         case 0x5C: a = {0x03, 0x41, pid, 140}; break;
         case 0x0F: a = {0x03, 0x41, pid, 70}; break;
+        case 0x33: a = {0x03, 0x41, pid, 101}; break;
         default: a = {0x03, 0x7F, 0x01, 0x12}; break;  // sub-function not supported
       }
       answer = frame(0x7E8, false, a);
@@ -587,7 +588,7 @@ static void test_profile_polls_only() {
   TEST_ASSERT_EQUAL_STRING(
       "{\"type\":\"obd\",\"seq\":7,\"proto\":\"can11/500\",\"car\":\"vw-golf7-gti\",\"rpm\":3000,"
       "\"pedal_raw_pct\":50.2,\"pedal_pct\":54.1,\"throttle_pct\":25.1,\"speed_kmh\":72,\"map_kpa\":180,\"maf_gps\":20.00,\"lambda\":1.000,"
-      "\"fuel_lph_ecu\":9.60,\"coolant_c\":90,\"oil_c\":100,\"intake_c\":30,\"fuel_lph\":6.57,\"fuel_src\":\"maf\",\"batt_v\":14.1}",
+      "\"fuel_lph_ecu\":9.60,\"coolant_c\":90,\"oil_c\":100,\"intake_c\":30,\"baro_kpa\":101,\"boost_kpa\":79,\"fuel_lph\":6.57,\"fuel_src\":\"maf\",\"batt_v\":14.1}",
       json);
   int64_t v;
   TEST_ASSERT_TRUE(d.valueMilli("speed_kmh", now, v));
@@ -651,7 +652,7 @@ static void test_profile_polls_only() {
   int sent = 0;
   for (const uint32_t end = now + 10000; now < end; now++) sent += d.nextRequest(now, tx);
   TEST_ASSERT_FALSE(d.answering(now));
-  TEST_ASSERT_LESS_THAN(70, sent);  // 11 values, up to three tries each, then one each every 5 s
+  TEST_ASSERT_LESS_THAN(70, sent);  // 12 values, up to three tries each, then one each every 5 s
 }
 
 // Fuel used, distance and fuel economy from the flow and the speed.

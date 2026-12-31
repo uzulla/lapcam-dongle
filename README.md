@@ -49,7 +49,7 @@ OBD ポートに車内の CAN がそのまま出ている車 (NC など) はプ�
 | 名前 | 車 | 値 |
 |---|---|---|
 | `mazda-nc` | マツダ ロードスター / MX-5 NC (2005-2015) | 流れているもの: `rpm` `speed_kmh` `pedal_pct` `load_pct` `coolant_c` `intake_c`。問い合わせるもの: `inj_ms` `maf_gps` `lambda` (と、計算で出す `fuel_lph`) |
-| `vw-golf7-gti` | VW ゴルフ 7 / 7.5 GTI (MQB、2013-2020) | 流れているもの: なし (下記)。問い合わせるもの: `rpm` `pedal_pct` `pedal_raw_pct` `throttle_pct` `speed_kmh` `map_kpa` `maf_gps` `lambda` `fuel_lph_ecu` `coolant_c` `oil_c` `intake_c` (と、`fuel_lph` と積算・平均燃費) |
+| `vw-golf7-gti` | VW ゴルフ 7 / 7.5 GTI (MQB、2013-2020) | 流れているもの: なし (下記)。問い合わせるもの: `rpm` `pedal_raw_pct` (と `pedal_pct`) `throttle_pct` `speed_kmh` `map_kpa` `baro_kpa` (と `boost_kpa`) `maf_gps` `lambda` `fuel_lph_ecu` `coolant_c` `oil_c` `intake_c` (と、`fuel_lph` と積算・平均燃費) |
 
 ```json
 {"type":"obd","seq":3,"proto":"can11/500","car":"mazda-nc","rpm":3250,"speed_kmh":123.4,"pedal_pct":45.5,
@@ -94,7 +94,9 @@ OBD ポートに車内の CAN がそのまま出ている車 (NC など) はプ�
   | `pedal_pct` | (計算) | — | アクセル開度 (0〜100)。`pedal_raw_pct` の 15 以下を 0、80 以上を 100 として引き伸ばしたもの。相対アクセル位置 (PID `5A`) はこの車では 0 のまま動かなかったので使っていない |
   | `throttle_pct` | `11` | 200 ms | スロットルバルブ |
   | `speed_kmh` | `0D` | 200 ms | 車速 (1 km/h 刻み) |
-  | `map_kpa` | `0B` | 200 ms | 吸気管の絶対圧。過給圧は、ここから大気圧 (約 100) を引いたもの |
+  | `map_kpa` | `0B` | 100 ms | 吸気管の絶対圧。この PID は 255 kPa が上限 |
+  | `baro_kpa` | `33` | 2 秒 | 大気圧 |
+  | `boost_kpa` | (計算) | — | ブースト圧 = `map_kpa` − `baro_kpa`。負圧の間は負の値。上限は約 150 (`map_kpa` の上限のため) |
   | `maf_gps` / `lambda` | `10` / `34` | 100 / 200 ms | 吸入空気量、実測の空燃比 |
   | `fuel_lph_ecu` | `5E` | 500 ms | ECU が出す燃料流量 (L/h)。この車では燃料の値が動かなかったので、参考に出しているだけ |
   | `coolant_c` / `oil_c` / `intake_c` | `05` / `5C` / `0F` | 1〜2 秒 | 水温、油温、吸気温 |
@@ -104,7 +106,7 @@ OBD ポートに車内の CAN がそのまま出ている車 (NC など) はプ�
     2. `"ecu"`: `fuel_lph_ecu`
     3. `"map"`: `map_kpa`・`rpm`・`intake_c` から吸入空気量を推定して (排気量 1984 cc、充填効率 90 % と置く) `lambda` で割る。**粗い推定** (吸気温はインタークーラーの後ろの温度ではなく、充填効率も回転数で変わる)
   - ゴルフ 7.5 GTI で値が取れることは確認済み。ただし、どの PID に答えているかの一覧はまだ取っていない。答えない PID は JSON から抜けるだけで、3 回で見切って以後は 5 秒に 1 回だけ試す
-  - 問い合わせは合わせて毎秒 70 回ほどで、ECU 1 つが答えられる量の目安。遅ければ、いちばん待たされている値から順に聞く
+  - 問い合わせは合わせて毎秒 75 回ほどで、ECU 1 つが答えられる量の目安。遅ければ、いちばん待たされている値から順に聞く
   - 聞くだけの NC と違い、**この車種では dongle が送信し続ける**。答えが 3 秒無ければ止めて、1〜8 秒おきに 1 回だけ試す形に下がる
     (車種を選ばない OBD-II のポーリングと同じ)。それでも、止めた車に挿しっぱなしにするとバッテリーを減らすことがある
   - 標準の PID だけなので、MQB の他のガソリン車 (ゴルフ 7 R、アウディ S3 など) でも動く見込み
