@@ -178,7 +178,8 @@ dongle は lapcam の [beacon](https://github.com/uzulla/lapcam/blob/main/docs/b
   dongle と lapcam が同じ Wi-Fi に居ればよく、IP を入れる必要は無い
 - **映像の反転**: ページのボタンで `cam-image <IP> <vflip|hflip>=<true|false|toggle>` を dongle に送ると、dongle が lapcam の指令
   (UDP 47475) として送り、返事をページに渡す。返事が無ければ 0.7 秒おきに 3 回まで送り直す (同じ指令が 2 度効くことは無い)
-- 反転は**その場だけ**の変更。カメラ (prudynt) を再起動すると SD カードの設定に戻る。残したい時は lapcam の画面で変える
+- 反転は **lapcam が SD カードに保存する** (`prudynt-osd.json` の `image`。lapcam の画面の反転ボタンと同じ場所)。カメラを再起動しても残る。
+  保存できなかった時 (返事の `saved` が `false`) はページにそう出る。保存に対応する前の lapcam (beacon) では、その場だけの変更で、再起動すると元に戻る
 - **今の画面を見る**: ページの「画面を見る」で `cam-shot <IP>` を送ると、dongle が lapcam の Web API にサインインして静止画
   (`/api/snapshot.jpg`、1280×720、約 80 KB) を取り、受け取りながら 1/8 (160×90、グレー、約 14 KB) に縮めて、1 行ずつスマホに渡す
   (BLE の live、種類 `p`)。2 秒ほどで出る。カメラがどこを向いているか、上下が合っているかを見るためのもの
