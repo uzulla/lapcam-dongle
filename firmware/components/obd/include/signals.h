@@ -61,11 +61,25 @@ struct Profile {
   // the ECU gives no air flow: the engine's displacement and how well it fills (percent).
   uint16_t displacementMl = 0;
   uint8_t fillPct = 0;
+  // Optional, for telling the gear from rpm and speed: every forward gear's overall ratio
+  // (gear x final drive) in thousandths, first gear first, and how far the car goes in one
+  // turn of a driven wheel.
+  const uint16_t* gearsMilli = nullptr;
+  size_t gearCount = 0;
+  uint16_t tyreMm = 0;
 };
 
 extern const Profile kProfiles[];
 extern const size_t kProfileCount;
 const Profile* findProfile(const char* name);
+
+// The gear (1 = first) whose ratio fits this rpm and speed, or 0 (neutral) when none does: the
+// clutch is open or slipping, the car is all but standing, the engine is not turning, or the
+// profile has no gears. A gear fits when engine turns per wheel turn are within two fifths of the
+// way to the next gear's ratio (so between two gears there is a stretch that is neither); first
+// gear also takes up to a quarter more.
+// Reverse is not told apart: it reads as whichever forward gear it is nearest to, or neutral.
+int gearFor(const Profile& p, int64_t rpmMilli, int64_t kmhMilli);
 
 // True if a frame with this id carries one of the profile's signals, or an answer to its polls.
 bool profileWants(const Profile& p, uint32_t id);
@@ -81,6 +95,12 @@ class Decoder {
   // A poll the ECU refuses (or does not answer) is asked again only after this.
   static constexpr uint32_t kPollBackoffMs = 5000;
   static constexpr size_t kMaxPolls = 12;
+  // The gear shown changes (to another gear, or to neutral) once rpm and speed have said the
+  // same thing for this long.
+  static constexpr uint32_t kGearSettleMs = 120;
+  // Below this speed and this rpm no gear is told.
+  static constexpr int64_t kGearMinKmhMilli = 3000;
+  static constexpr int64_t kGearMinRpmMilli = 300000;
 
   explicit Decoder(const Profile& p) : profile_(p) {}
   void onFrame(const CanFrame& f, uint32_t nowMs);
@@ -93,6 +113,10 @@ class Decoder {
   bool nextRequest(uint32_t nowMs, CanFrame& out);
   void onTxFailed(uint32_t nowMs);
   bool valueMilli(const char* key, uint32_t nowMs, int64_t& out) const;
+  // Works out the gear from the rpm and speed of this moment. Call every few tens of ms.
+  void updateGear(uint32_t nowMs);
+  // 0 = neutral (or not known). For profiles with gears the JSON has "gear":"N" / "1" / "2" ...
+  int gear() const { return gear_; }
   // Fuel flow in thousandths of L/h as it is right now (not smoothed), from the first of these
   // that gives more than nothing; `src` says which:
   //   "maf": maf_gps and lambda
@@ -133,6 +157,9 @@ class Decoder {
   PollState polls_[kMaxPolls] = {};
   int waiting_ = -1;         // poll whose answer is awaited
   uint32_t deadline_ = 0;
+  int gear_ = 0;             // shown
+  int gearSeen_ = 0;         // what rpm and speed last said, and since when
+  uint32_t gearSeenMs_ = 0;
 };
 
 }  // namespace obd

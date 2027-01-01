@@ -387,6 +387,7 @@ static bool follow(const obd::Profile& p) {
       const bool haveFlow = decoder.fuelFlowMilli(now, flow);
       const bool haveSpeed = decoder.valueMilli("speed_kmh", now, speed);
       fuelMeter.update(now, haveFlow, flow, haveSpeed, speed);
+      decoder.updateGear(now);
       // The totals only make sense for a car whose fuel flow is known.
       const size_t n = decoder.toJson(now, seq++, battMv, json, sizeof(json), p.pollCount ? &fuelMeter : nullptr);
       if (n) {
