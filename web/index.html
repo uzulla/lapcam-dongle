@@ -27,7 +27,7 @@
   .kv b { color: var(--muted); font-weight: 500; }
   .ok { color: var(--ok); } .warn { color: var(--warn); } .muted { color: var(--muted); }
   .num { font-variant-numeric: tabular-nums; }
-  .big { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 10px; }
+  .big { display: grid; grid-template-columns: 1fr 1fr auto; gap: 10px; margin-bottom: 10px; }
   .big div { border: 1px solid var(--line); border-radius: 10px; padding: 8px 12px; }
   .big b { display: block; font-size: 13px; color: var(--muted); font-weight: 500; }
   .big span { font-size: 34px; font-weight: 600; line-height: 1.15; font-variant-numeric: tabular-nums; }
@@ -78,6 +78,7 @@
     <div class="big">
       <div><b>回転数</b><span id="v_rpm">—</span><small>rpm</small></div>
       <div><b>車速</b><span id="v_speed_kmh">—</span><small>km/h</small></div>
+      <div><b>ギア</b><span id="v_gear">—</span></div>
     </div>
     <div class="bars">
       <b>アクセル</b><i><u id="b_pedal_pct"></u></i><span id="v_pedal_pct">—</span>
@@ -385,7 +386,7 @@ const FUEL_SRC = { maf: '吸入空気量と空燃比から計算', ecu: 'ECU の
 const CAR_BIG = ['rpm', 'speed_kmh'];
 // バー: [右端の値, 単位, 小数の桁, 左端の値 (無ければ 0)]。ブーストは左端が -100 kPa (負圧) で、右端が 150 kPa、0 の位置 (左から 40 %) に線を引いてある。噴射パルス幅と燃料流量の右端は NC (2.0L) の全開あたりを目安にした値
 const CAR_BARS = { pedal_pct: [100, '%', 1], throttle_pct: [100, '%', 1], inj_ms: [20, 'ms', 2], fuel_lph: [50, 'L/h', 1], boost_kpa: [150, 'kPa', 0, -100] };
-const CAR_META = ['type', 'seq', 'proto', 'car', 'ecu'];
+const CAR_META = ['type', 'seq', 'proto', 'car', 'ecu', 'gear'];   // gear は大きい表示の方に出す
 let carCount = 0, carRateAt = 0, carRate = 0;
 
 function showCar(j) {
@@ -395,6 +396,7 @@ function showCar(j) {
   if (now - carRateAt >= 2000) { carRate = carCount * 1000 / (now - carRateAt); carCount = 0; carRateAt = now; }
   $('car_body').classList.remove('stale');
   for (const k of CAR_BIG) $('v_' + k).textContent = k in j ? Math.round(j[k]) : '—';
+  $('v_gear').textContent = j.gear || '—';   // "N"・"1"・"2"…。ギア比の表が無い車種 (と OBD-II のポーリング) には無い
   for (const [k, [max, unit, digits, min = 0]] of Object.entries(CAR_BARS)) {
     const has = k in j;
     $('v_' + k).textContent = has ? `${j[k].toFixed(digits)} ${unit}` : '—';
@@ -688,10 +690,12 @@ if (demo) {
     const t = (performance.now() - t0) / 1000, w = 0.5 + 0.5 * Math.sin(t / 2);
     demoT = t;
     const speed = 40 + 90 * w;
+    // 回転数と車速から決めたギア (dongle と同じ考え方の作り物): 速度で 2〜5 速、切り替わる間は N
+    const gearNo = 2 + Math.min(3, Math.floor((speed - 40) / 24)), gear = (speed - 40) % 24 < 1.5 ? 'N' : String(gearNo);
     const j = demoCar
       ? { type: 'obd', seq: seq++, proto: 'can11/500', car: demoCar, rpm: Math.round(2000 + 4500 * w), speed_kmh: +speed.toFixed(1),
           pedal_pct: +(Math.max(0, Math.cos(t / 2)) * 100).toFixed(1), load_pct: 50.2, coolant_c: 90, intake_c: 25,
-          inj_ms: +(2 + 6 * w).toFixed(2), maf_gps: +(5 + 60 * w).toFixed(2), lambda: 0.998, boost_kpa: Math.round(-65 + 190 * w), fuel_lph_raw: +((5 + 60 * w) / 14.7 * 3600 / 745).toFixed(2), fuel_lph: +((5 + 60 * w) / 14.7 * 3600 / 745).toFixed(2),
+          inj_ms: +(2 + 6 * w).toFixed(2), maf_gps: +(5 + 60 * w).toFixed(2), lambda: 0.998, boost_kpa: Math.round(-65 + 190 * w), gear, fuel_lph_raw: +((5 + 60 * w) / 14.7 * 3600 / 745).toFixed(2), fuel_lph: +((5 + 60 * w) / 14.7 * 3600 / 745).toFixed(2),
           fuel_l: +((t - demoFuelT0) * 0.0032).toFixed(3), trip_km: +((t - demoFuelT0) * 0.0236).toFixed(2), fuel_l_1m: +(0.12 + 0.1 * w).toFixed(3), fuel_l_1h: +Math.min(11.5, (t - demoFuelT0) * 0.0032).toFixed(3), km_per_l: 7.4, batt_v: 14.1 }
       : { type: 'obd', seq: seq++, proto: 'can11/500', ecu: '7E8', rpm: Math.round(2000 + 4500 * w), throttle_pct: +(10 + 80 * w).toFixed(1),
           speed_kmh: Math.round(speed), load_pct: 50.2, coolant_c: 90, intake_c: 25, ecu_v: 13.85, batt_v: 14.1 };

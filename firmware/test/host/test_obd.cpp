@@ -347,7 +347,7 @@ static void test_profile_mazda_nc() {
   TEST_ASSERT_EQUAL(strlen(json), n);
   TEST_ASSERT_EQUAL_STRING(
       "{\"type\":\"obd\",\"seq\":3,\"proto\":\"can11/500\",\"car\":\"mazda-nc\",\"rpm\":3250,"
-      "\"speed_kmh\":123.4,\"pedal_pct\":45.5,\"batt_v\":14.1}",
+      "\"speed_kmh\":123.4,\"pedal_pct\":45.5,\"gear\":\"N\",\"batt_v\":14.1}",
       json);
   TEST_ASSERT_EQUAL(0, d.toJson(now, 3, 14100, json, n));
 
@@ -365,7 +365,7 @@ static void test_profile_mazda_nc() {
   TEST_ASSERT_GREATER_THAN(0, d.toJson(now, 4, -1, json, sizeof(json)));
   TEST_ASSERT_EQUAL_STRING(
       "{\"type\":\"obd\",\"seq\":4,\"proto\":\"can11/500\",\"car\":\"mazda-nc\",\"load_pct\":50.2,"
-      "\"coolant_c\":90,\"intake_c\":-10}",
+      "\"coolant_c\":90,\"intake_c\":-10,\"gear\":\"N\"}",
       json);
   now += obd::Decoder::kStaleMs;
   TEST_ASSERT_FALSE(d.fresh(now));
@@ -468,7 +468,7 @@ static void test_profile_polls() {
   char json[768];
   TEST_ASSERT_GREATER_THAN(0, d.toJson(now, 1, -1, json, sizeof(json)));
   // 20 g/s of air at lambda 1: 20 / 14.7 * 3600 / 745 = 6.57 L/h.
-  TEST_ASSERT_NOT_NULL(strstr(json, "\"inj_ms\":4.00,\"maf_gps\":20.00,\"lambda\":1.000,\"fuel_lph\":6.57,\"fuel_src\":\"maf\"}"));
+  TEST_ASSERT_NOT_NULL(strstr(json, "\"inj_ms\":4.00,\"maf_gps\":20.00,\"lambda\":1.000,\"gear\":\"N\",\"fuel_lph\":6.57,\"fuel_src\":\"maf\"}"));
 
   // With a meter: the flow as it is right now under another name, then the meter's values.
   obd::FuelMeter meter;
@@ -477,7 +477,7 @@ static void test_profile_polls() {
   meter.update(now, true, 3000, true, 60000);
   meter.update(now + 40, true, 5000, true, 60000);
   TEST_ASSERT_GREATER_THAN(0, d.toJson(now, 1, -1, json, sizeof(json), &meter));
-  TEST_ASSERT_NOT_NULL(strstr(json, "\"lambda\":1.000,\"fuel_lph_raw\":6.57,\"fuel_src\":\"maf\",\"fuel_lph\":4.00,\"fuel_l\":0.000,\"fuel_l_1m\":0.000,\"fuel_l_1h\":0.000,\"trip_km\":0.00}"));
+  TEST_ASSERT_NOT_NULL(strstr(json, "\"lambda\":1.000,\"gear\":\"N\",\"fuel_lph_raw\":6.57,\"fuel_src\":\"maf\",\"fuel_lph\":4.00,\"fuel_l\":0.000,\"fuel_l_1m\":0.000,\"fuel_l_1h\":0.000,\"trip_km\":0.00}"));
 
   // A value the ECU refuses is asked for rarely; the others go on, and fuel_lph does not need it.
   refusePulseWidth = true;
@@ -588,7 +588,7 @@ static void test_profile_polls_only() {
   TEST_ASSERT_EQUAL_STRING(
       "{\"type\":\"obd\",\"seq\":7,\"proto\":\"can11/500\",\"car\":\"vw-golf7-gti\",\"rpm\":3000,"
       "\"pedal_raw_pct\":50.2,\"pedal_pct\":54.1,\"throttle_pct\":25.1,\"speed_kmh\":72,\"map_kpa\":180,\"maf_gps\":20.00,\"lambda\":1.000,"
-      "\"fuel_lph_ecu\":9.60,\"coolant_c\":90,\"oil_c\":100,\"intake_c\":30,\"baro_kpa\":101,\"boost_kpa\":79,\"fuel_lph\":6.57,\"fuel_src\":\"maf\",\"batt_v\":14.1}",
+      "\"fuel_lph_ecu\":9.60,\"coolant_c\":90,\"oil_c\":100,\"intake_c\":30,\"baro_kpa\":101,\"boost_kpa\":79,\"gear\":\"N\",\"fuel_lph\":6.57,\"fuel_src\":\"maf\",\"batt_v\":14.1}",
       json);
   int64_t v;
   TEST_ASSERT_TRUE(d.valueMilli("speed_kmh", now, v));
@@ -751,6 +751,100 @@ static void test_fuel_meter() {
   TEST_ASSERT_FALSE(m.economyMilli(v));
 }
 
+// The gear from rpm and speed: each gear of both cars at its own ratio, what lies between two
+// gears, and the cases that are neutral.
+static void test_gear() {
+  const obd::Profile* nc = obd::findProfile("mazda-nc");
+  const obd::Profile* golf = obd::findProfile("vw-golf7-gti");
+  TEST_ASSERT_EQUAL(5, nc->gearCount);
+  TEST_ASSERT_EQUAL(6, golf->gearCount);
+  // rpm (in thousandths) at this speed in this gear: overall ratio x wheel turns a minute.
+  auto rpmAt = [](const obd::Profile& p, int gear, int64_t kmhMilli) {
+    return kmhMilli * 1000 * p.gearsMilli[gear - 1] / (60 * p.tyreMm);
+  };
+  for (const obd::Profile* p : {nc, golf}) {
+    for (int g = 1; g <= static_cast<int>(p->gearCount); g++) {
+      for (const int64_t kmh : {20000, 60000, 140000}) {
+        const int64_t rpm = rpmAt(*p, g, kmh);
+        TEST_ASSERT_EQUAL(g, obd::gearFor(*p, rpm, kmh));
+        // Tyres 5 % off either way (worn, another size, the speed reading a little out).
+        TEST_ASSERT_EQUAL(g, obd::gearFor(*p, rpm * 105 / 100, kmh));
+        TEST_ASSERT_EQUAL(g, obd::gearFor(*p, rpm * 95 / 100, kmh));
+      }
+      if (g == static_cast<int>(p->gearCount)) continue;
+      // Half way between two gears is neither.
+      const int64_t between = (rpmAt(*p, g, 60000) + rpmAt(*p, g + 1, 60000)) / 2;
+      TEST_ASSERT_EQUAL(0, obd::gearFor(*p, between, 60000));
+    }
+    // Clutch slipping away from a stop: revs far above first gear's. A little above is first.
+    TEST_ASSERT_EQUAL(0, obd::gearFor(*p, rpmAt(*p, 1, 10000) * 2, 10000));
+    TEST_ASSERT_EQUAL(1, obd::gearFor(*p, rpmAt(*p, 1, 10000) * 12 / 10, 10000));
+    // Coasting with the clutch open: revs far below top gear's.
+    const int top = p->gearCount;
+    TEST_ASSERT_EQUAL(0, obd::gearFor(*p, rpmAt(*p, top, 100000) * 7 / 10, 100000));
+    // Standing (or all but), and the engine not turning.
+    TEST_ASSERT_EQUAL(0, obd::gearFor(*p, 800000, 0));
+    TEST_ASSERT_EQUAL(0, obd::gearFor(*p, rpmAt(*p, 1, 2900), 2900));
+    TEST_ASSERT_EQUAL(0, obd::gearFor(*p, 0, 60000));
+  }
+  // What the cars do: the NC in fifth turns about 3000 rpm at 100 km/h, the Golf in sixth 1900.
+  TEST_ASSERT_EQUAL(5, obd::gearFor(*nc, 3000000, 100000));
+  TEST_ASSERT_EQUAL(4, obd::gearFor(*nc, 3650000, 100000));
+  TEST_ASSERT_EQUAL(6, obd::gearFor(*golf, 1900000, 100000));
+  TEST_ASSERT_EQUAL(3, obd::gearFor(*golf, 4700000, 100000));
+  // The Golf's speed comes in whole km/h, rounded down: 1st at 10.9 km/h reads as 10.
+  TEST_ASSERT_EQUAL(1, obd::gearFor(*golf, rpmAt(*golf, 1, 10900), 10000));
+  // A profile without gears.
+  obd::Profile none = *nc;
+  none.gearCount = 0;
+  TEST_ASSERT_EQUAL(0, obd::gearFor(none, 3000000, 100000));
+  char json[768];
+  obd::Decoder plain(none);
+  plain.updateGear(0);
+  TEST_ASSERT_GREATER_THAN(0, plain.toJson(0, 1, -1, json, sizeof(json)));
+  TEST_ASSERT_NULL(strstr(json, "gear"));
+
+  // In the decoder: the NC's frame 0x201 carries rpm * 4 and (km/h + 100) * 100.
+  obd::Decoder d(*nc);
+  uint32_t now = 1000;
+  auto drive = [&](int64_t rpm, int64_t kmh, uint32_t ms) {
+    const uint16_t r = rpm * 4, s = (kmh + 100) * 100;
+    for (const uint32_t end = now + ms; now < end; now += 10) {
+      d.onFrame(frame(0x201, false, {static_cast<uint8_t>(r >> 8), static_cast<uint8_t>(r), 0, 0,
+                                     static_cast<uint8_t>(s >> 8), static_cast<uint8_t>(s), 0, 0xFF}), now);
+      d.updateGear(now);
+    }
+  };
+  auto shown = [&]() {
+    TEST_ASSERT_GREATER_THAN(0, d.toJson(now, 1, -1, json, sizeof(json)));
+    const char* at = strstr(json, "\"gear\":\"");
+    TEST_ASSERT_NOT_NULL(at);
+    return at[8];
+  };
+  TEST_ASSERT_EQUAL('N', shown());
+  // Third at 80 km/h is 3888 rpm. It shows once it has held for kGearSettleMs.
+  drive(3888, 80, obd::Decoder::kGearSettleMs - 10);
+  TEST_ASSERT_EQUAL('N', shown());
+  drive(3888, 80, 30);
+  TEST_ASSERT_EQUAL('3', shown());
+  TEST_ASSERT_EQUAL(3, d.gear());
+  // The revs passing through another gear's ratio for a moment change nothing.
+  drive(2924, 80, 50);
+  TEST_ASSERT_EQUAL('3', shown());
+  drive(3888, 80, 200);
+  // Clutch open, revs falling: neutral, then fourth.
+  drive(1500, 80, 200);
+  TEST_ASSERT_EQUAL('N', shown());
+  drive(2924, 78, 200);
+  TEST_ASSERT_EQUAL('4', shown());
+  // The values stop coming: neutral.
+  now += obd::Decoder::kStaleMs + 10;
+  d.updateGear(now);
+  now += obd::Decoder::kGearSettleMs;
+  d.updateGear(now);
+  TEST_ASSERT_EQUAL(0, d.gear());
+}
+
 // Every profile fits the decoder and the datagram, with every value at its widest.
 static void test_profiles_fit() {
   for (size_t i = 0; i < obd::kProfileCount; i++) {
@@ -768,6 +862,8 @@ static void test_profiles_fit() {
       d.onFrame(frame(p.respId, false, s22 ? std::vector<uint8_t>{0x05, 0x62, tx.data[2], tx.data[3], 0xFF, 0xFF}
                                            : std::vector<uint8_t>{0x04, 0x41, tx.data[2], 0xFF, 0xFF}), now);
     }
+    // Ratios go down gear by gear (gearFor relies on it).
+    for (size_t k = 1; k < p.gearCount; k++) TEST_ASSERT_TRUE(p.gearsMilli[k] < p.gearsMilli[k - 1]);
     // A meter after a long, thirsty drive.
     obd::FuelMeter meter;
     for (uint32_t now = 0; now < 36000000; now += 200) meter.update(now, true, 999990, true, 999900);
@@ -793,6 +889,7 @@ int main() {
   RUN_TEST(test_profile_polls);
   RUN_TEST(test_profile_polls_only);
   RUN_TEST(test_fuel_meter);
+  RUN_TEST(test_gear);
   RUN_TEST(test_profiles_fit);
   return UNITY_END();
 }

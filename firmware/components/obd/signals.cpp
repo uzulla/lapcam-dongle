@@ -31,6 +31,10 @@ static const Poll kMazdaNcPolls[] = {
     {"lambda", 0x01, 0x34, 2, 1, 32768, 0, 3, 200},    // actual equivalence ratio (wide-band sensor)
 };
 
+// Five-speed manual: 3.136 / 1.888 / 1.330 / 1.000 / 0.814, final drive 4.100 (the maker's
+// figures for the NCEC 5MT). Tyres 205/50R16 (205/45R17 is within 1 %).
+static const uint16_t kMazdaNc5mtGears[] = {12858, 7741, 5453, 4100, 3337};
+
 // VW Golf 7 / 7.5 GTI (MQB, EA888 gen 3, 2013-2020). The diagnostic socket sits behind the
 // gateway (J533) and carries none of the car's own frames, so nothing can be listened to:
 // everything is asked from the engine ECU (7E0 / 7E8), with standard OBD-II PIDs (service 01)
@@ -63,11 +67,18 @@ static const Poll kVwGolf7GtiPolls[] = {
     {"baro_kpa", 0x01, 0x33, 1, 1, 1, 0, 0, 2000},
 };
 
+// Six-speed DSG (DQ250): 2.923 / 1.791 / 1.142 / 0.777 / 0.800 / 0.638, final drive 4.769 for
+// first to fourth and 3.444 for fifth and sixth (the maker's figures for the Golf 7 GTI).
+// Tyres 225/45R17 or 225/40R18 (the same to within 1 %).
+static const uint16_t kVwGolf7Gti6dsgGears[] = {13940, 8541, 5446, 3706, 2755, 2197};
+
 const Profile kProfiles[] = {
     {"mazda-nc", "Mazda MX-5 / Roadster NC", 500000, kMazdaNc, sizeof(kMazdaNc) / sizeof(kMazdaNc[0]),
-     kMazdaNcPolls, sizeof(kMazdaNcPolls) / sizeof(kMazdaNcPolls[0]), 0x7E0, 0x7E8},
+     kMazdaNcPolls, sizeof(kMazdaNcPolls) / sizeof(kMazdaNcPolls[0]), 0x7E0, 0x7E8, 0, 0,
+     kMazdaNc5mtGears, sizeof(kMazdaNc5mtGears) / sizeof(kMazdaNc5mtGears[0]), 1870},
     {"vw-golf7-gti", "VW Golf 7 / 7.5 GTI (MQB)", 500000, nullptr, 0,
-     kVwGolf7GtiPolls, sizeof(kVwGolf7GtiPolls) / sizeof(kVwGolf7GtiPolls[0]), 0x7E0, 0x7E8, 1984, 90},
+     kVwGolf7GtiPolls, sizeof(kVwGolf7GtiPolls) / sizeof(kVwGolf7GtiPolls[0]), 0x7E0, 0x7E8, 1984, 90,
+     kVwGolf7Gti6dsgGears, sizeof(kVwGolf7Gti6dsgGears) / sizeof(kVwGolf7Gti6dsgGears[0]), 1940},
 };
 const size_t kProfileCount = sizeof(kProfiles) / sizeof(kProfiles[0]);
 
@@ -84,6 +95,36 @@ bool profileWants(const Profile& p, uint32_t id) {
     if (p.signals[i].id == id) return true;
   }
   return false;
+}
+
+int gearFor(const Profile& p, int64_t rpmMilli, int64_t kmhMilli) {
+  if (!p.gearCount || !p.tyreMm) return 0;
+  if (kmhMilli < Decoder::kGearMinKmhMilli || rpmMilli < Decoder::kGearMinRpmMilli) return 0;
+  // Engine turns per wheel turn, in thousandths: rpm / (metres a minute / metres a turn).
+  const int64_t ratio = rpmMilli * p.tyreMm * 60 / (kmhMilli * 1000);
+  for (size_t i = 0; i < p.gearCount; i++) {
+    const int64_t r = p.gearsMilli[i];
+    int64_t up = i > 0 ? (p.gearsMilli[i - 1] - r) * 2 / 5 : -1;
+    int64_t down = i + 1 < p.gearCount ? (r - p.gearsMilli[i + 1]) * 2 / 5 : -1;
+    // Top gear has one neighbour: as much room on the open side as towards it. Above first
+    // gear there is a quarter: that is the clutch slipping a little, or a speed reading that
+    // is coarse and late while the car gathers speed (the Golf's is in whole km/h, 5 a second).
+    if (down < 0) down = up < 0 ? r / 10 : up;
+    if (up < 0) up = r / 4;
+    if (ratio >= r - down && ratio <= r + up) return i + 1;
+  }
+  return 0;
+}
+
+void Decoder::updateGear(uint32_t nowMs) {
+  int64_t rpm, kmh;
+  const int now = valueMilli("rpm", nowMs, rpm) && valueMilli("speed_kmh", nowMs, kmh)
+                      ? gearFor(profile_, rpm, kmh) : 0;
+  if (now != gearSeen_) {
+    gearSeen_ = now;
+    gearSeenMs_ = nowMs;
+  }
+  if (gear_ != gearSeen_ && nowMs - gearSeenMs_ >= kGearSettleMs) gear_ = gearSeen_;
 }
 
 void Decoder::onFrame(const CanFrame& f, uint32_t nowMs) {
@@ -311,6 +352,12 @@ size_t Decoder::toJson(uint32_t nowMs, uint32_t seq, int battMv, char* buf, size
     if (w <= 0 || static_cast<size_t>(w) >= size - n) return 0;
     n = appendFixed(buf, size, n + w, map - baro, 0);
     if (!n) return 0;
+  }
+  if (profile_.gearCount) {
+    w = gear_ > 0 ? snprintf(buf + n, size - n, ",\"gear\":\"%d\"", gear_)
+                  : snprintf(buf + n, size - n, ",\"gear\":\"N\"");
+    if (w <= 0 || static_cast<size_t>(w) >= size - n) return 0;
+    n += w;
   }
   int64_t flow;
   const char* src = nullptr;

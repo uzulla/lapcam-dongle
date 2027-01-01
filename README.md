@@ -48,12 +48,12 @@ OBD ポートに車内の CAN がそのまま出ている車 (NC など) はプ�
 
 | 名前 | 車 | 値 |
 |---|---|---|
-| `mazda-nc` | マツダ ロードスター / MX-5 NC (2005-2015) | 流れているもの: `rpm` `speed_kmh` `pedal_pct` `load_pct` `coolant_c` `intake_c`。問い合わせるもの: `inj_ms` `maf_gps` `lambda` (と、計算で出す `fuel_lph`) |
-| `vw-golf7-gti` | VW ゴルフ 7 / 7.5 GTI (MQB、2013-2020) | 流れているもの: なし (下記)。問い合わせるもの: `rpm` `pedal_raw_pct` (と `pedal_pct`) `throttle_pct` `speed_kmh` `map_kpa` `baro_kpa` (と `boost_kpa`) `maf_gps` `lambda` `fuel_lph_ecu` `coolant_c` `oil_c` `intake_c` (と、`fuel_lph` と積算・平均燃費) |
+| `mazda-nc` | マツダ ロードスター / MX-5 NC (2005-2015) | 流れているもの: `rpm` `speed_kmh` `pedal_pct` `load_pct` `coolant_c` `intake_c`。問い合わせるもの: `inj_ms` `maf_gps` `lambda` (と、計算で出す `fuel_lph`)。計算で出すもの: `gear` (5MT) |
+| `vw-golf7-gti` | VW ゴルフ 7 / 7.5 GTI (MQB、2013-2020) | 流れているもの: なし (下記)。問い合わせるもの: `rpm` `pedal_raw_pct` (と `pedal_pct`) `throttle_pct` `speed_kmh` `map_kpa` `baro_kpa` (と `boost_kpa`) `maf_gps` `lambda` `fuel_lph_ecu` `coolant_c` `oil_c` `intake_c` (と、`fuel_lph` と積算・平均燃費)。計算で出すもの: `gear` (6 速 DSG) |
 
 ```json
-{"type":"obd","seq":3,"proto":"can11/500","car":"mazda-nc","rpm":3250,"speed_kmh":123.4,"pedal_pct":45.5,
- "load_pct":50.2,"coolant_c":90,"intake_c":25,"inj_ms":4.00,"maf_gps":20.00,"lambda":1.000,"fuel_lph_raw":6.57,"fuel_src":"maf","fuel_lph":6.52,
+{"type":"obd","seq":3,"proto":"can11/500","car":"mazda-nc","rpm":3650,"speed_kmh":123.4,"pedal_pct":45.5,
+ "load_pct":50.2,"coolant_c":90,"intake_c":25,"inj_ms":4.00,"maf_gps":20.00,"lambda":1.000,"gear":"5","fuel_lph_raw":6.57,"fuel_src":"maf","fuel_lph":6.52,
  "fuel_l":0.260,"fuel_l_1m":0.060,"fuel_l_1h":0.260,"trip_km":2.60,"km_per_l":10.0,"batt_v":14.1}
 ```
 
@@ -110,6 +110,22 @@ OBD ポートに車内の CAN がそのまま出ている車 (NC など) はプ�
   - 聞くだけの NC と違い、**この車種では dongle が送信し続ける**。答えが 3 秒無ければ止めて、1〜8 秒おきに 1 回だけ試す形に下がる
     (車種を選ばない OBD-II のポーリングと同じ)。それでも、止めた車に挿しっぱなしにするとバッテリーを減らすことがある
   - 標準の PID だけなので、MQB の他のガソリン車 (ゴルフ 7 R、アウディ S3 など) でも動く見込み
+- **ギア (`gear`)**: 回転数と車速から決めた今のギア。`"1"` `"2"` … か `"N"` (文字列)。ギア比の表を持つプロファイルにだけ出る (OBD-II のポーリングには出ない)
+  - 決め方: エンジンの回転数 ÷ 駆動輪の回転数 (= `rpm` × タイヤ 1 回転で進む距離 × 60 ÷ (`speed_kmh` × 1000)) を、各ギアの総減速比 (変速比 × 最終減速比) と比べる。
+    隣のギアとの差の 4 割以内に入っていればそのギア、どのギアにも入らなければ `N`。1 速だけは上側を 25 % まで取る (半クラッチの終わりや、加速中の車速の遅れのため)
+  - `N` になるのは: クラッチを切っている・滑っている (発進、変速の途中)、3 km/h 未満、300 rpm 未満、回転数か車速が届いていない時
+  - 表示が変わるのは、同じ判定が 0.12 秒続いてから (回転数が別のギアの比を一瞬通り過ぎても変わらない)
+  - **リバースは見分けない**。近い比の前進ギア (1 速あたり) か `N` になる
+  - クラッチを切って惰行している時に、回転数がたまたま別のギアの比に合えば、そのギアが出る
+  | | 変速比 | 最終減速比 | タイヤ (1 回転で進む距離) |
+  |---|---|---|---|
+  | `mazda-nc` (5MT) | 3.136 / 1.888 / 1.330 / 1.000 / 0.814 | 4.100 | 205/50R16 (1870 mm。205/45R17 も 1 % 以内) |
+  | `vw-golf7-gti` (6 速 DSG、DQ250) | 2.923 / 1.791 / 1.142 / 0.777 / 0.800 / 0.638 | 1〜4 速 4.769、5・6 速 3.444 | 225/45R17・225/40R18 (1940 mm) |
+
+  - 変速比はカタログの諸元から。タイヤの距離は外径からの計算値 (外周の 97 %) で、**実車では未確認**。5 % ずれても判定は変わらない。
+    合わせ直す時は、あるギアで一定速で走った時の `rpm` と `speed_kmh` を見る (NC の 5 速は 100 km/h で約 2975 rpm、ゴルフの 6 速は約 1890 rpm になる計算)
+  - 6MT の NC、7 速 DSG や 6MT のゴルフでは合わない (表は `signals.cpp` の `kMazdaNc5mtGears` / `kVwGolf7Gti6dsgGears`)
+  - ゴルフは車速が 1 km/h 刻み・毎秒 5 回なので、低い速度で強く加速している間は `N` が混じることがある
 - プロファイルを足す: `firmware/components/obd/signals.cpp` に表 (フレームの ID、バイト位置、倍率。問い合わせる値があればその表も) を足して `kProfiles` に載せる
 
 ### 新しい車を調べる
@@ -150,6 +166,7 @@ USED  0.06L  0.068L/min  AVG   7.1km/L
 - バーは 20 段階 (`bar 22` = 括弧 2 文字 + 20 段)。回転数は 7500 rpm で右端 (`mul .obd.rpm 0.0133334` で 0〜100 にしている。右端を変えるなら 100 ÷ 回転数)
 - `USED` は使った燃料 (L) を小数 2 桁で切り捨てて出す (`trunc 5 (lpad 6 .obd.fuel_l)`: 3 桁で届く値を右寄せして、最後の 1 桁を落とす)。その右は直近 1 分の消費 (L/min) と通算の平均燃費
 - 車の値が 1 秒届かないと `CAN OFFLINE` とだけ出す (`stale_ms`。車に挿していない、エンジンが止まっている、dongle が Wi-Fi に居ない)
+- ギアは `{{.obd.gear}}` で出せる (`N`・`1`・`2`…。例: `GEAR {{.obd.gear}}`)
 - 使える値は 5006 番の JSON のメンバーそのまま (`.obd.rpm`、`.obd.pedal_pct`、`.obd.inj_ms`、`.obd.fuel_lph` など)。届いていない値は空になる
 - 車が無くても試せる: `python3 tools/fake-obd.py <lapcam のアドレス> 30` が作り物の値を送る
 
@@ -176,7 +193,7 @@ dongle は lapcam の [beacon](https://github.com/uzulla/lapcam/blob/main/docs/b
 `web/index.html` 1 枚。作りは [m5camera-ble-wifi](https://github.com/uzulla/m5camera-ble-wifi) のページと同じ。
 
 - **状態**: RaceBox との接続、車の値が取れているか、Wi-Fi と IP、電源電圧
-- **車**: 回転数・車速と、アクセル・スロットル・噴射パルス幅・燃料流量のバー、届いているその他の値すべて (1 秒に 5 回)。バーの右端は噴射パルス幅が 20 ms、燃料流量が 50 L/h
+- **車**: 回転数・車速・ギアと、アクセル・スロットル・噴射パルス幅・燃料流量のバー、届いているその他の値すべて (1 秒に 5 回)。バーの右端は噴射パルス幅が 20 ms、燃料流量が 50 L/h
 - **RaceBox**: 測位、速度、位置、G、ジャイロ (1 秒に 2 回)
 - **車種**: プロファイルの選択、流れている CAN の調査 (`can-survey` の結果を表で)
 - **lapcam (カメラ)**: 同じ Wi-Fi に居る lapcam の一覧 (名前、IP、配信の状態、電波)、今の画面 (小さい静止画)、映像の上下・左右の反転
