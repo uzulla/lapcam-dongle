@@ -32,6 +32,7 @@ static constexpr uint16_t kBeaconPort = 47474;
 static constexpr uint16_t kCommandPort = 47475;
 static constexpr uint32_t kResendMs = 700;
 static constexpr int kTries = 3;
+static constexpr int kAnswerRetries = 12;  // 25 ms apart: the answer to the phone, when BLE is busy
 
 // The command being sent (one at a time). Guarded by `lock`.
 static SemaphoreHandle_t lock;
@@ -272,13 +273,28 @@ static void linkTask(void*) {
       buf[n] = '\0';
       const bool beacon = strstr(buf, "\"type\":\"lapcam-beacon\"") != nullptr;
       const bool result = strstr(buf, "\"type\":\"lapcam-command-result\"") != nullptr;
+      bool answer = false;  // the answer to the command the phone sent through us
       if (result) {
         xSemaphoreTake(lock, portMAX_DELAY);
-        if (pending.active && strstr(buf, pending.id)) pending.active = false;
+        if (pending.active && strstr(buf, pending.id)) {
+          pending.active = false;
+          answer = true;
+        }
         xSemaphoreGive(lock);
       }
       if (beacon) lastBeaconUs = esp_timer_get_time();
-      if (beacon || result) app::bleLive('c', buf, n);
+      if (beacon || result) {
+        // A beacon comes again in a few seconds; the answer comes once, and the page only
+        // learns from it that the camera could not save the flip. So try it again for a
+        // moment while the notification queue is full (the page drops a half-sent message).
+        int retries = 0;
+        bool sent = app::bleLive('c', buf, n);
+        while (!sent && answer && retries++ < kAnswerRetries) {
+          vTaskDelay(pdMS_TO_TICKS(25));
+          sent = app::bleLive('c', buf, n);
+        }
+        if (!sent && answer) ESP_LOGW(TAG, "the camera's answer did not reach the phone");
+      }
     }
     // (Re)send the pending command; the camera does not run the same id twice.
     bool gaveUp = false;
