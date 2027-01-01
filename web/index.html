@@ -111,7 +111,7 @@
 
 <section>
   <h2>lapcam（カメラ）</h2>
-  <p class="muted" style="margin:0 0 8px;font-size:14px">dongle と同じ Wi-Fi に居る lapcam が、数秒ごとに出す知らせを拾って並べます。反転はその場だけの変更で、カメラを再起動すると SD カードの設定に戻ります。</p>
+  <p class="muted" style="margin:0 0 8px;font-size:14px">dongle と同じ Wi-Fi に居る lapcam が、数秒ごとに出す知らせを拾って並べます。反転は lapcam が SD カードに保存し、カメラを再起動しても残ります（保存に対応していない古い lapcam では、再起動で元に戻ります）。</p>
   <ul class="nets" id="cams"><li class="muted">まだ見つかっていません</li></ul>
   <canvas id="shot" width="160" height="90" hidden style="width:100%;image-rendering:pixelated;border-radius:8px;background:#000;margin-top:8px"></canvas>
   <div id="cam_msg" class="muted" style="margin:6px 0"></div>
@@ -256,7 +256,10 @@ function onCamera(j) {
   } else if (j.type === 'lapcam-command-result') {
     const cam = cams.get(j.host);
     if (j.ok && j.result && j.result.image && cam) { cam.image = { ...(cam.image || {}), ...j.result.image }; showCams(); }
-    $('cam_msg').textContent = j.ok ? '' : `${j.host || 'カメラ'}: ${j.error || '失敗しました'}`;
+    // saved: lapcam が反転を SD カードに保存できたか。古い lapcam の返事には無い
+    const unsaved = j.ok && j.result && j.result.saved === false;
+    $('cam_msg').textContent = !j.ok ? `${j.host || 'カメラ'}: ${j.error || '失敗しました'}`
+      : unsaved ? `${j.host || 'カメラ'}: 反転しましたが、保存できませんでした（再起動で元に戻ります）` : '';
     log(`lapcam ${j.host || ''}: ${j.ok ? JSON.stringify(j.result) : 'エラー ' + j.error}`);
   }
 }
@@ -645,7 +648,7 @@ function demoCommand(line) {
     const key = line.includes('vflip') ? 'vflip' : 'hflip';
     demoFlip[key] = !demoFlip[key];
     say('OK sent to the camera', 20);
-    setTimeout(() => onMessage('c', JSON.stringify({ type: 'lapcam-command-result', v: 1, id: 'demo', host: 'lapcam-f7d5', cmd: 'image', ok: true, result: { image: { [key]: demoFlip[key] } } })), 200);
+    setTimeout(() => onMessage('c', JSON.stringify({ type: 'lapcam-command-result', v: 1, id: 'demo', host: 'lapcam-f7d5', cmd: 'image', ok: true, result: { image: { [key]: demoFlip[key] }, saved: true } })), 200);
   }
   else if (line.startsWith('cam-shot ')) {
     // a made-up picture: sky, ground, a road narrowing upwards
