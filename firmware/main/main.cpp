@@ -1052,6 +1052,8 @@ static void dataTask(void*) {
 //   cam-image <ip> <vflip|hflip>=<true|false|toggle>   flip the picture of a lapcam camera
 //   cam-pass<TAB><password> / cam-pass-clear          the cameras' sign-in password (NVS)
 //   cam-shot <ip>                                      a small still picture, to the phone
+//   cam-state <ip>                                     the camera's recording / streaming state, to the phone
+//   cam-set <ip> <rec|rec-auto|live|live-auto>=<on|off>   SD recording / YouTube streaming: now, or when the camera boots
 //   can-survey                           list the CAN ids on the bus (listens for 3 s)
 
 // Leaves the RaceBox that is connected (or being connected to); scanning starts again by itself.
@@ -1203,6 +1205,10 @@ static void handleCommand(char* line) {
     }
   } else if (strncmp(line, "cam-shot ", 9) == 0) {
     if (const char* err = app::camShot(line + 9)) app::reply("ERR %s", err);
+  } else if (strncmp(line, "cam-state ", 10) == 0) {
+    if (const char* err = app::camState(line + 10)) app::reply("ERR %s", err);
+  } else if (strncmp(line, "cam-set ", 8) == 0) {
+    if (const char* err = app::camSet(line + 8)) app::reply("ERR %s", err);
   } else if (strcmp(line, "fuel-reset") == 0) {
     app::fuelReset();
     app::reply("OK fuel reset");

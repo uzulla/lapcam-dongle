@@ -172,7 +172,8 @@ USED  0.06L  0.068L/min  AVG   7.1km/L
 
 ## lapcam を見つける・操作する
 
-dongle は lapcam の [beacon](https://github.com/uzulla/lapcam/blob/main/docs/beacon.md) を使う。lapcam 側に設定は要らない (パスワードも要らない)。
+dongle は lapcam の [beacon](https://github.com/uzulla/lapcam/blob/main/docs/beacon.md) と Web API を使う。lapcam 側に設定は要らない
+(見つける・反転するだけならパスワードも要らない)。
 
 - **見つける**: lapcam が数秒ごとに LAN へ流す知らせ (UDP 47474 のブロードキャスト) を dongle が受け、そのままスマホのページに渡す (BLE の live、種類 `c`)。
   dongle と lapcam が同じ Wi-Fi に居ればよく、IP を入れる必要は無い
@@ -183,11 +184,30 @@ dongle は lapcam の [beacon](https://github.com/uzulla/lapcam/blob/main/docs/b
 - **今の画面を見る**: ページの「画面を見る」で `cam-shot <IP>` を送ると、dongle が lapcam の Web API にサインインして静止画
   (`/api/snapshot.jpg`、1280×720、約 80 KB) を取り、受け取りながら 1/8 (160×90、グレー、約 14 KB) に縮めて、1 行ずつスマホに渡す
   (BLE の live、種類 `p`)。2 秒ほどで出る。カメラがどこを向いているか、上下が合っているかを見るためのもの
-  - これには **lapcam のパスワード**が要る (ページの欄か `cam-pass<TAB>パスワード` で dongle の NVS に保存。`cam-pass-clear` で消す)。
+  - これと下の録画・配信には **lapcam のパスワード**が要る (ページの欄か `cam-pass<TAB>パスワード` で dongle の NVS に保存。`cam-pass-clear` で消す)。
     見つける・反転するだけなら要らない
   - パスワードはスマホから dongle へ BLE で送る。この BLE は暗号化していないので、Wi-Fi のパスフレーズと同じく、登録は人の居ない所で行う
   - 縮小は ESP32-C3 の ROM に入っている JPEG デコーダ (TJpgDec) で行う。元の画像を溜める場所は要らない
-- dongle が lapcam に送るのは、反転の指令と、この静止画の取得 (サインインを含む) だけ
+- **録画と YouTube 配信**: ページのボタンで、SD カードへの録画と YouTube への配信を始める・止める、カメラの起動時に自動で始めるかを変える。
+  dongle が lapcam の Web API (静止画と同じサインイン) に頼み、その後の状態を聞いてページに渡す。**実機では未確認**
+
+  | dongle への指令 | lapcam の API | lapcam の画面でいうと |
+  |---|---|---|
+  | `cam-set <IP> rec=<on\|off>` | `POST /api/record` (`start` / `stop`) | Camera タブの Record / Stop recording |
+  | `cam-set <IP> rec-auto=<on\|off>` | `POST /api/recordings/settings` (`autostart`) | Recordings タブの「起動時に録画を始める」 |
+  | `cam-set <IP> live=<on\|off>` | `POST /api/relay` (`start` / `stop`) | Camera タブの Go live / Stop |
+  | `cam-set <IP> live-auto=<on\|off>` | `POST /api/relay` (`enable` / `disable`) | Stream タブの「起動時に配信を始める」 |
+  | `cam-state <IP>` | `GET /api/status`、`GET /api/recordings` | (状態を聞くだけ) |
+
+  - 状態は dongle が作る JSON でページに届く (BLE の live、種類 `c`): `{"type":"dongle-cam-state","ip":"192.168.11.112","rec":false,"rec_auto":false,"sd":true,"live":true,"live_auto":true,"live_configured":true}`。
+    分からなかった項目は入らない。続けて `OK camera state` / `OK camera set` の行、うまくいかなかった時は `ERR ...` の行 (lapcam が断った時は `ERR camera: <lapcam の言葉>`)
+  - ページは、カメラを見つけた時に 1 度だけ自動で状態を聞く (パスワードが未登録ならそう出る)。止める操作は 2 回押し
+  - `live` は lapcam の Go live と同じで、配信の見張り役 (`youtube-relay`) が動いているか。YouTube に出ているかは一覧の「配信中」(beacon の `stream.state`) で見る。
+    ストリームキーが未設定 (`live_configured` が `false`) だと始められない。配信を止めるのは ffmpeg の終了を待つので 15 秒ほど、長いと 1 分近くかかる (dongle は 70 秒待つ)
+  - `rec=on` の後に録画が始まらなかった時 (SD カードが無い、など) は `ERR the recording did not start`
+  - 「起動時に録画」は `GET /api/recordings` (カードの録画の一覧) の答えにしか入っていないので、`cam-state` はその答えを読み流して拾う。録画が多いと数秒かかる
+  - 操作は 1 つずつ (前の返事が来るまでは `ERR busy with the camera`)。「画面を見る」とも同時には動かない
+- dongle が lapcam に送るのは、反転の指令と、静止画の取得、録画・配信の操作と状態の取得 (どれもサインインを含む) だけ
 
 ## スマホのページ (Web Bluetooth)
 
@@ -197,7 +217,7 @@ dongle は lapcam の [beacon](https://github.com/uzulla/lapcam/blob/main/docs/b
 - **車**: 回転数・車速・ギアと、アクセル・スロットル・噴射パルス幅・燃料流量のバー、届いているその他の値すべて (1 秒に 5 回)。バーの右端は噴射パルス幅が 20 ms、燃料流量が 50 L/h
 - **RaceBox**: 測位、速度、位置、G、ジャイロ (1 秒に 2 回)
 - **車種**: プロファイルの選択、流れている CAN の調査 (`can-survey` の結果を表で)
-- **lapcam (カメラ)**: 同じ Wi-Fi に居る lapcam の一覧 (名前、IP、配信の状態、電波)、今の画面 (小さい静止画)、映像の上下・左右の反転
+- **lapcam (カメラ)**: 同じ Wi-Fi に居る lapcam の一覧 (名前、IP、配信の状態、電波)、今の画面 (小さい静止画)、映像の上下・左右の反転、録画と YouTube 配信の開始・停止と、起動時に自動で始めるかの設定
 - **Wi-Fi**: 接続先の登録・削除・優先順位の並べ替え (8 件まで)、どれに繋がっているか
 
 | 端末 | ブラウザ | |
@@ -258,7 +278,7 @@ Wi-Fi のパスフレーズは登録の時に平文で飛ぶ。esp32-racebox-bri
 ESP-IDF v6.1。[mise](https://mise.jdx.dev) のタスクは、ESP-IDF と WiCAN (USB) のあるホスト (既定は `wvx`) に ssh して実行する。
 
 ```sh
-mise run fw:test       # ユニットテスト (RaceBox のパーサ、OBD のポーリング)
+mise run fw:test       # ユニットテスト (RaceBox のパーサ、OBD のポーリング、lapcam の API の答えの読み取り)
 mise run fw:flash      # ビルドして書き込む
 mise run fw:log        # シリアルコンソールを 10 秒
 mise run wifi:set      # Wi-Fi の接続先を USB 経由で足す (NVS。ソースにもイメージにも入らない)。スマホのページからもできる
