@@ -61,7 +61,7 @@ const char* camShot(const char* ip);
 // stops one, or sets whether it starts when the camera boots, and then asks. The state goes to
 // the phone as {"type":"dongle-cam-state","ip":..,"rec":..,"rec_auto":..,"sd":..,"live":..,
 // "live_auto":..,"live_configured":..} (BLE live kind 'c'; a member is left out when unknown),
-// followed by an "OK camera ..." line; an "ERR ..." line when it did not work.
+// followed by an "OK camera ..." line; an "ERR cam-ctl: ..." line when it did not work.
 const char* camState(const char* ip);
 const char* camSet(const char* args);
 

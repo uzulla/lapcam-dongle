@@ -1206,9 +1206,9 @@ static void handleCommand(char* line) {
   } else if (strncmp(line, "cam-shot ", 9) == 0) {
     if (const char* err = app::camShot(line + 9)) app::reply("ERR %s", err);
   } else if (strncmp(line, "cam-state ", 10) == 0) {
-    if (const char* err = app::camState(line + 10)) app::reply("ERR %s", err);
+    if (const char* err = app::camState(line + 10)) app::reply("ERR cam-ctl: %s", err);
   } else if (strncmp(line, "cam-set ", 8) == 0) {
-    if (const char* err = app::camSet(line + 8)) app::reply("ERR %s", err);
+    if (const char* err = app::camSet(line + 8)) app::reply("ERR cam-ctl: %s", err);
   } else if (strcmp(line, "fuel-reset") == 0) {
     app::fuelReset();
     app::reply("OK fuel reset");

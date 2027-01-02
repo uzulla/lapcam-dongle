@@ -120,7 +120,7 @@
   <ul class="nets" id="cams"><li class="muted">まだ見つかっていません</li></ul>
   <canvas id="shot" width="160" height="90" hidden style="width:100%;image-rendering:pixelated;border-radius:8px;background:#000;margin-top:8px"></canvas>
   <div id="cam_msg" class="muted" style="margin:6px 0"></div>
-  <label for="campass">lapcam のパスワード（「画面を見る」と録画・配信の操作に必要。dongle に保存します）</label>
+  <label for="campass">lapcam のパスワード（「画面を見る」と録画・配信の操作に必要。dongle に保存します。保存してある間は、BLE の届く範囲にいる人も、この dongle を通して録画・配信を操作できます）</label>
   <input id="campass" type="password" autocapitalize="off" autocomplete="off">
   <div class="row" style="margin-top:10px">
     <button id="campass_set" disabled>保存</button>
@@ -349,6 +349,7 @@ function showCams() {
     const look = document.createElement('button');
     look.textContent = '画面を見る';
     look.className = 'primary';
+    look.disabled = !!camBusy;   // dongle は録画・配信の操作中、画像を取らない
     look.onclick = async () => {
       $('cam_msg').textContent = `${c.host} の画面を取っています…`;
       shotRows = 0;
@@ -621,15 +622,17 @@ function onLine(line) {
     'ERR this lapcam does not tell its recording and streaming state': 'この lapcam は録画・配信の状態を返しません（古い版かもしれません）',
     'ERR sign-in failed': 'lapcam にサインインできませんでした', 'ERR out of memory': 'dongle のメモリが足りません。少し待ってやり直してください',
   };
-  if (CAM_LINES[line]) $('cam_msg').textContent = CAM_LINES[line];
-  else if (line.startsWith('ERR camera: ')) $('cam_msg').textContent = `カメラが断りました: ${line.slice(12)}`;
-  else if (camBusy && line.startsWith('ERR ')) $('cam_msg').textContent = `失敗: ${line.slice(4)}`;
-  // 録画・配信の操作の失敗: この後に状態が届くこともある（その時、この表示は消さない）。届かない時のために、ここでボタンを戻す
-  if (camBusy && line.startsWith('ERR ')) {
-    const b = camBusy;
-    b.failed = true;
-    setTimeout(() => { if (camBusy === b) { camBusy = null; showCams(); } }, 6000);
-  }
+  // 録画・配信の操作の失敗は "ERR cam-ctl: ..." で来る（他の指令の ERR と見分けるため。他の ERR では、待っている操作をやめない）
+  const ctlErr = line.startsWith('ERR cam-ctl: ') ? line.slice(13) : null;
+  if (ctlErr != null) {
+    $('cam_msg').textContent = CAM_LINES[`ERR ${ctlErr}`] || (ctlErr.startsWith('camera: ') ? `カメラが断りました: ${ctlErr.slice(8)}` : `失敗: ${ctlErr}`);
+    // この後に状態が届くこともある（その時、この表示は消さない）。届かない時のために、ここでボタンを戻す
+    if (camBusy) {
+      const b = camBusy;
+      b.failed = true;
+      setTimeout(() => { if (camBusy === b) { camBusy = null; showCams(); } }, 6000);
+    }
+  } else if (CAM_LINES[line]) $('cam_msg').textContent = CAM_LINES[line];
   if (line === 'OK camera password saved') { camAsked.clear(); showCams(); }   // パスワードが入ったので、状態を聞き直す
   if (line.startsWith('WIFI\t')) {
     const [, ssid, kind, pin] = line.split('\t');

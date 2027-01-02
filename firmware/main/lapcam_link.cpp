@@ -380,12 +380,17 @@ static const char* camRead(const char* ip, bool withRecAuto, ApiAnswer& a, CamSt
   if (st.rec < 0) st.rec = camjson::boolIn(rec, "\"active\":");
   st.sd = camjson::boolIn(rec, "\"sd_mounted\":");
   if (withRecAuto && st.recAuto < 0) {
-    // Only /api/recordings tells it, after the list of every file on the card
+    // Only /api/recordings tells it, after the list of every file on the card. When that does
+    // not work (a card that cannot be listed, too slow), the rest is still worth telling: it
+    // stays unknown, and the page shows it so.
     a.scanOnly = true;
     const char* e = api(ip, "/api/recordings", nullptr, 20000, a, err, errSize);
     a.scanOnly = false;
-    if (e) return e;
-    st.recAuto = a.scan.value;
+    if (e) {
+      ESP_LOGW(TAG, "recording at boot not known: %s", e);
+    } else {
+      st.recAuto = a.scan.value;
+    }
   }
   return nullptr;
 }
@@ -417,7 +422,12 @@ static void ctlTask(void*) {
   const bool reached = !err || err == errA || strncmp(err, "the recording", 13) == 0;
   const char* readErr = reached ? camRead(ip, !key[0], answer, st, errB, sizeof(errB)) : nullptr;
   if (!err) err = readErr;
-  if (err) app::reply("ERR %s", err);
+  // lapcam's answer to the start / stop could not be read (cut short): what it says now decides
+  if (!err && strcmp(key, "rec") == 0 && st.rec >= 0 && st.rec != (on ? 1 : 0)) {
+    err = on ? "the recording did not start" : "the recording did not stop";
+  }
+  // "cam-ctl:" tells the page that the line is about this request, not another command's
+  if (err) app::reply("ERR cam-ctl: %s", err);
   if (reached && !readErr) {
     char json[200];
     int n = snprintf(json, sizeof(json), "{\"type\":\"dongle-cam-state\",\"ip\":\"%s\"", ip);

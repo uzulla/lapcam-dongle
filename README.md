@@ -200,13 +200,17 @@ dongle は lapcam の [beacon](https://github.com/uzulla/lapcam/blob/main/docs/b
   | `cam-state <IP>` | `GET /api/status`、`GET /api/recordings` | (状態を聞くだけ) |
 
   - 状態は dongle が作る JSON でページに届く (BLE の live、種類 `c`): `{"type":"dongle-cam-state","ip":"192.168.11.112","rec":false,"rec_auto":false,"sd":true,"live":true,"live_auto":true,"live_configured":true}`。
-    分からなかった項目は入らない。続けて `OK camera state` / `OK camera set` の行、うまくいかなかった時は `ERR ...` の行 (lapcam が断った時は `ERR camera: <lapcam の言葉>`)
+    分からなかった項目は入らない。続けて `OK camera state` / `OK camera set` の行、うまくいかなかった時は `ERR cam-ctl: ...` の行 (lapcam が断った時は `ERR cam-ctl: camera: <lapcam の言葉>`。`cam-ctl:` は、ページが他の指令の `ERR` と見分けるため)
   - ページは、カメラを見つけた時に 1 度だけ自動で状態を聞く (パスワードが未登録ならそう出る)。止める操作は 2 回押し
   - `live` は lapcam の Go live と同じで、配信の見張り役 (`youtube-relay`) が動いているか。YouTube に出ているかは一覧の「配信中」(beacon の `stream.state`) で見る。
     ストリームキーが未設定 (`live_configured` が `false`) だと始められない。配信を止めるのは ffmpeg の終了を待つので 15 秒ほど、長いと 1 分近くかかる (dongle は 70 秒待つ)
-  - `rec=on` の後に録画が始まらなかった時 (SD カードが無い、など) は `ERR the recording did not start`
+  - `rec=on` の後に録画が始まらなかった時 (SD カードが無い、など) は `ERR cam-ctl: the recording did not start`
+  - `GET /api/recordings` が答えない時は、「起動時に録画」だけ分からないまま (ページでは「？」)、他の状態は届く
   - 「起動時に録画」は `GET /api/recordings` (カードの録画の一覧) の答えにしか入っていないので、`cam-state` はその答えを読み流して拾う。録画が多いと数秒かかる
-  - 操作は 1 つずつ (前の返事が来るまでは `ERR busy with the camera`)。「画面を見る」とも同時には動かない
+  - 操作は 1 つずつ (前の返事が来るまでは `ERR cam-ctl: busy with the camera`)。「画面を見る」とも同時には動かない
+  - **パスワードを dongle に保存してある間は、BLE の届く範囲にいる誰でも、パスワードを知らなくても録画・配信を操作できる**
+    (配信を始める・止める、録画を止める、起動時の設定を変える。dongle の BLE は暗号化も認証もしない: [BLE のサービス](#ble-のサービス))。
+    困る場所では `cam-pass-clear` (ページの「消す」) で消しておく。消すと「画面を見る」も使えない
 - dongle が lapcam に送るのは、反転の指令と、静止画の取得、録画・配信の操作と状態の取得 (どれもサインインを含む) だけ
 
 ## スマホのページ (Web Bluetooth)
@@ -242,6 +246,7 @@ Web Bluetooth は HTTPS のページでしか動かないので、GitHub Pages (
 | command | `9b3c0005-…` | write: コンソールのコマンド 1 行 (`car-list`、`car-set <名前>`、`car-clear`、`can-survey`、`wifi-list`、`wifi-del<TAB>ssid` など)。返事は live の `l` |
 
 **暗号化もペアリングもしていない** (m5camera-ble-wifi と同じ)。BLE の届く範囲にいる人は、値を読むことも Wi-Fi の接続先を書き換えることもでき、
+lapcam のパスワードを保存してあれば、lapcam の画面を見ることも、録画・配信を操作することもできる。
 Wi-Fi のパスフレーズは登録の時に平文で飛ぶ。esp32-racebox-bridge は「起動後 60 秒だけ・暗号化あり」だったが、走行中にスマホからいつでも繋げることを優先して変えた
 (ペアリングを保存しない暗号化は、繋ぐたびにスマホが確認を出し、ブラウザからは扱いにくい)。
 
