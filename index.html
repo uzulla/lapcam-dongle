@@ -48,6 +48,11 @@
   ul.nets { list-style: none; padding: 0; margin: 0 0 8px; }
   ul.nets li { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 6px 0; border-bottom: 1px solid var(--line); }
   ul.nets li:last-child { border-bottom: 0; }
+  ul.nets li.cam { display: block; }
+  ul.nets li.cam .row { margin-top: 6px; }
+  button.on { border-color: var(--ok); color: var(--ok); font-weight: 600; }
+  button.rec { border-color: var(--warn); color: var(--warn); font-weight: 600; }
+  button.armed { background: var(--warn); border-color: var(--warn); color: #fff; }
   pre#log { font-size: 12px; max-height: 160px; overflow: auto; margin: 0; white-space: pre-wrap; color: var(--muted); }
   #unsupported { display: none; }
 </style>
@@ -111,11 +116,11 @@
 
 <section>
   <h2>lapcam（カメラ）</h2>
-  <p class="muted" style="margin:0 0 8px;font-size:14px">dongle と同じ Wi-Fi に居る lapcam が、数秒ごとに出す知らせを拾って並べます。反転は lapcam が SD カードに保存し、カメラを再起動しても残ります（保存に対応していない古い lapcam では、再起動で元に戻ります）。</p>
+  <p class="muted" style="margin:0 0 8px;font-size:14px">dongle と同じ Wi-Fi に居る lapcam が、数秒ごとに出す知らせを拾って並べます。反転は lapcam が SD カードに保存し、カメラを再起動しても残ります（保存に対応していない古い lapcam では、再起動で元に戻ります）。録画と YouTube 配信は、今すぐの開始・停止と、カメラの起動時に自動で始めるかを変えられます（止める時は 2 回押します）。</p>
   <ul class="nets" id="cams"><li class="muted">まだ見つかっていません</li></ul>
   <canvas id="shot" width="160" height="90" hidden style="width:100%;image-rendering:pixelated;border-radius:8px;background:#000;margin-top:8px"></canvas>
   <div id="cam_msg" class="muted" style="margin:6px 0"></div>
-  <label for="campass">lapcam のパスワード（「画面を見る」に必要。dongle に保存します）</label>
+  <label for="campass">lapcam のパスワード（「画面を見る」と録画・配信の操作に必要。dongle に保存します）</label>
   <input id="campass" type="password" autocapitalize="off" autocomplete="off">
   <div class="row" style="margin-top:10px">
     <button id="campass_set" disabled>保存</button>
@@ -203,7 +208,10 @@ function gatt(fn) {
 $('connect').onclick = async () => {
   try {
     device = await navigator.bluetooth.requestDevice({ filters: [{ namePrefix: 'Lapcam-Dongle-' }], optionalServices: [SVC] });   // 名前だけで絞る: 設定サービスの UUID は esp32-racebox 系の機器 (logbox) と同じなので、UUID で絞るとそれらも出てしまう
-    device.addEventListener('gattserverdisconnected', () => { log('切断されました'); setConnected(false); ch = {}; });
+    device.addEventListener('gattserverdisconnected', () => {
+      log('切断されました'); setConnected(false); ch = {};
+      camBusy = camArmed = null; camAsked.clear(); showCams();   // 繋ぎ直したら、録画・配信の状態を聞き直す
+    });
     log(`接続中: ${device.name}`);
     const server = await device.gatt.connect();
     const svc = await server.getPrimaryService(SVC);
@@ -221,6 +229,7 @@ $('connect').onclick = async () => {
 };
 $('disconnect').onclick = () => device?.gatt?.disconnect();
 
+function connected() { return demo || !!ch.command; }
 function command(line) {
   if (demo) return demoCommand(line);
   return gatt(() => ch.command.writeValueWithResponse(enc.encode(line)));
@@ -261,7 +270,40 @@ function onCamera(j) {
     $('cam_msg').textContent = !j.ok ? `${j.host || 'カメラ'}: ${j.error || '失敗しました'}`
       : unsaved ? `${j.host || 'カメラ'}: 反転しましたが、保存できませんでした（再起動で元に戻ります）` : '';
     log(`lapcam ${j.host || ''}: ${j.ok ? JSON.stringify(j.result) : 'エラー ' + j.error}`);
+  } else if (j.type === 'dongle-cam-state') {
+    // 録画・配信の状態（dongle が lapcam の Web API で聞いたもの）。分からなかった項目は入っていない
+    const cam = [...cams.values()].find(c => c.ip === j.ip);
+    if (cam) {
+      const { type, ip, ...st } = j;
+      cam.ctl = { ...(cam.ctl || {}), ...st };
+    }
+    if (camBusy && camBusy.ip === j.ip) {
+      if (!camBusy.failed) $('cam_msg').textContent = '';
+      camBusy = null;
+    }
+    showCams();
   }
+}
+
+// 録画・配信の操作。dongle は 1 つずつしか受けないので、返事（状態か ERR の行）が来るまで他のボタンを止める
+let camBusy = null;    // { ip, until, failed }
+let camArmed = null;   // 止める操作の 1 回目を押した: { id, until }
+const camAsked = new Set();   // 状態を自動で聞いたカメラ (IP)。見つけるたびに聞き直さない
+async function camCommand(c, line, msg) {
+  camBusy = { ip: c.ip, until: Date.now() + 90000, failed: false };
+  camArmed = null;
+  $('cam_msg').textContent = `${c.host}: ${msg}`;
+  showCams();
+  try { await command(line); }
+  catch (e) { camBusy = null; $('cam_msg').textContent = `失敗: ${e.message}`; showCams(); }
+}
+// 並んでいるカメラのうち、まだ聞いていないものの状態を 1 台ずつ聞く
+function askCamStates() {
+  if (camBusy || !connected()) return;
+  const c = [...cams.values()].find(c => c.ip && !camAsked.has(c.ip));
+  if (!c) return;
+  camAsked.add(c.ip);
+  camCommand(c, `cam-state ${c.ip}`, '録画と配信の状態を聞いています…');
 }
 
 // A still picture: one row a message (width, height, row as 16-bit little-endian, then grey pixels).
@@ -295,9 +337,12 @@ function showCams() {
   const ul = $('cams');
   ul.innerHTML = '';
   for (const [host, c] of cams) if (Date.now() - c.at > 30000) cams.delete(host);
+  if (camBusy && Date.now() > camBusy.until) { camBusy = null; $('cam_msg').textContent = 'dongle から返事がありません'; }
+  if (camArmed && Date.now() > camArmed.until) camArmed = null;
   if (!cams.size) { ul.innerHTML = '<li class="muted">まだ見つかっていません</li>'; return; }
   for (const c of [...cams.values()].sort((a, b) => a.host.localeCompare(b.host))) {
     const li = document.createElement('li');
+    li.className = 'cam';
     const stream = c.stream ? STREAM[c.stream.state] || c.stream.state : '';
     const flip = k => c.image && k in c.image ? (c.image[k] ? '：反転中' : '：そのまま') : '';
     li.innerHTML = `<span><b>${esc(c.host)}</b> <span class="muted">${esc(c.ip || '')}　${esc(stream)}${c.rssi_dbm != null ? '　' + c.rssi_dbm + ' dBm' : ''}${c.lapcam ? '　' + esc(c.lapcam) : ''}</span></span><span class="row"></span>`;
@@ -321,10 +366,53 @@ function showCams() {
       };
       li.lastChild.appendChild(b);
     }
+    li.appendChild(camControls(c));
     ul.appendChild(li);
   }
+  askCamStates();
 }
-setInterval(() => { if (cams.size) showCams(); }, 5000);
+setInterval(() => { if (cams.size || camBusy) showCams(); }, 5000);
+
+// 録画・配信のボタンの行。状態をまだ聞けていない時は、聞くボタンだけ
+function camControls(c) {
+  const row = document.createElement('span');
+  row.className = 'row';
+  const busy = !!camBusy || !connected();
+  const add = (text, cls, onclick, disabled) => {
+    const b = document.createElement('button');
+    b.textContent = text; b.className = cls; b.disabled = busy || !!disabled; b.onclick = onclick;
+    row.appendChild(b);
+  };
+  const st = c.ctl;
+  if (!st) {
+    add('録画・配信の状態を聞く', '', () => camCommand(c, `cam-state ${c.ip}`, '録画と配信の状態を聞いています…'));
+    return row;
+  }
+  // 今すぐの開始・停止。止めるのは 2 回押し（走行中の押し間違いで配信や録画を止めないため）
+  const now = (key, on, labels, onCls, doing, disabled) => {
+    const id = `${c.ip} ${key}`;
+    const armed = camArmed && camArmed.id === id;
+    add(armed ? 'もう一度押すと止めます' : on ? labels[1] : labels[0], armed ? 'armed' : on ? onCls : '', () => {
+      if (on && !armed) { camArmed = { id, until: Date.now() + 4000 }; showCams(); setTimeout(showCams, 4100); return; }
+      camCommand(c, `cam-set ${c.ip} ${key}=${on ? 'off' : 'on'}`, on ? doing[1] : doing[0]);
+    }, disabled);
+  };
+  // 起動時に自動で始めるか
+  const auto = (key, on, label, doing) => {
+    add(`${label}：${on == null ? '？' : on ? 'する' : 'しない'}`, on ? 'on' : '', () => {
+      camCommand(c, `cam-set ${c.ip} ${key}=${on ? 'off' : 'on'}`, on ? doing[1] : doing[0]);
+    }, on == null);
+  };
+  now('rec', st.rec, [st.sd === false ? '録画を始める（SD カードなし）' : '録画を始める', '● 録画中（止める）'], 'rec',
+    ['録画を始めています…', '録画を止めています…'], !st.rec && st.sd === false);
+  auto('rec-auto', st.rec_auto, '起動時に録画', ['起動時に録画するようにしています…', '起動時に録画しないようにしています…']);
+  // 配信: lapcam の Go live と同じく、配信の見張り役 (youtube-relay) が動いているかで見る。ストリームキーが無いと始められない
+  now('live', st.live, [st.live_configured === false ? '配信を始める（ストリームキー未設定）' : '配信を始める', '配信オン（止める）'], 'on',
+    ['配信を始めています…', '配信を止めています（1 分近くかかることがあります）…'], !st.live && st.live_configured === false);
+  auto('live-auto', st.live_auto, '起動時に配信', ['起動時に配信するようにしています…', '起動時に配信しないようにしています…']);
+  add('状態を更新', '', () => camCommand(c, `cam-state ${c.ip}`, '録画と配信の状態を聞いています…'));
+  return row;
+}
 
 function onMessage(kind, text) {
   if (kind === 'l') return onLine(text);
@@ -528,8 +616,21 @@ function onLine(line) {
     'ERR cannot reach the camera': 'カメラに繋がりません', 'ERR the camera did not answer': 'カメラから返事がありません',
     'ERR the camera has no picture now': 'カメラが今は画像を出せません', 'ERR busy with the last picture': '前の画像を取っている最中です',
     'ERR the phone is not taking the picture': '画像を送りきれませんでした', 'ERR the picture was cut short': '画像が途中で切れました',
+    'ERR busy with the camera': '前の操作の返事を待っています', 'ERR the camera did not answer in time': 'カメラの返事が時間内に来ませんでした。「状態を更新」で確かめてください',
+    'ERR the recording did not start': '録画が始まりませんでした（SD カードを確かめてください）', 'ERR the recording did not stop': '録画が止まりませんでした',
+    'ERR this lapcam does not tell its recording and streaming state': 'この lapcam は録画・配信の状態を返しません（古い版かもしれません）',
+    'ERR sign-in failed': 'lapcam にサインインできませんでした', 'ERR out of memory': 'dongle のメモリが足りません。少し待ってやり直してください',
   };
   if (CAM_LINES[line]) $('cam_msg').textContent = CAM_LINES[line];
+  else if (line.startsWith('ERR camera: ')) $('cam_msg').textContent = `カメラが断りました: ${line.slice(12)}`;
+  else if (camBusy && line.startsWith('ERR ')) $('cam_msg').textContent = `失敗: ${line.slice(4)}`;
+  // 録画・配信の操作の失敗: この後に状態が届くこともある（その時、この表示は消さない）。届かない時のために、ここでボタンを戻す
+  if (camBusy && line.startsWith('ERR ')) {
+    const b = camBusy;
+    b.failed = true;
+    setTimeout(() => { if (camBusy === b) { camBusy = null; showCams(); } }, 6000);
+  }
+  if (line === 'OK camera password saved') { camAsked.clear(); showCams(); }   // パスワードが入ったので、状態を聞き直す
   if (line.startsWith('WIFI\t')) {
     const [, ssid, kind, pin] = line.split('\t');
     netsNext.push({ ssid, open: kind === 'open', pinned: pin === 'pinned' });
@@ -663,6 +764,19 @@ function demoCommand(line) {
       if (y === 89) say('OK picture 160x90', 5);
     }, 100 + y * 15);
   }
+  else if (line.startsWith('cam-state ') || line.startsWith('cam-set ')) {
+    const [, ip, what] = line.split(' ');
+    let wait = 1800;
+    if (what) {
+      const [key, value] = what.split('=');
+      demoCtl[key.replace('-', '_')] = value === 'on';
+      if (key === 'live') wait = value === 'on' ? 2500 : 6000;
+    }
+    setTimeout(() => {
+      onMessage('c', JSON.stringify({ type: 'dongle-cam-state', ip, sd: true, live_configured: true, ...demoCtl }));
+      onMessage('l', what ? 'OK camera set' : 'OK camera state');
+    }, wait);
+  }
   else if (line.startsWith('cam-pass')) say(line === 'cam-pass-clear' ? 'OK camera password cleared' : 'OK camera password saved', 30);
   else if (line === 'fuel-reset') { demoFuelT0 = demoT; say('OK fuel reset', 30); }
   else if (line === 'can-survey') {
@@ -679,13 +793,14 @@ const demoRbs = ['RaceBox Mini 0123456789', 'RaceBox Mini S 2233445566'];
 let demoRbPin = '';
 const demoRbNow = () => demoRbPin || demoRbs[0];   // 固定すると、そちらに繋ぎ替わったことにする
 const demoFlip = { vflip: false, hflip: false };
+const demoCtl = { rec: false, rec_auto: false, live: true, live_auto: true };
 let demoNets = [{ ssid: 'HomeAP', open: false }, { ssid: 'lapcam-pit', open: false }, { ssid: 'TrackGuest', open: true }];
 if (demo) {
   setConnected(true);
   command('car-list');
   command('wifi-list');
   command('rb-list');
-  const demoBeacon = () => onMessage('c', JSON.stringify({ type: 'lapcam-beacon', v: 1, seq: 1, host: 'lapcam-f7d5', iface: 'wlan0', ip: '192.168.11.112', lapcam: 'v3.0.0', uptime_s: 943, stream: { state: 'streaming', elapsed_s: 866 }, rssi_dbm: -41, mem_free_mb: 57, load1: '2.08' }));
+  const demoBeacon = () => onMessage('c', JSON.stringify({ type: 'lapcam-beacon', v: 1, seq: 1, host: 'lapcam-f7d5', iface: 'wlan0', ip: '192.168.11.112', lapcam: 'v3.0.0', uptime_s: 943, stream: { state: demoCtl.live ? 'streaming' : 'stopped', elapsed_s: demoCtl.live ? 866 : null }, rssi_dbm: -41, mem_free_mb: 57, load1: '2.08' }));
   demoBeacon(); setInterval(demoBeacon, 5000);
   const t0 = performance.now();
   let seq = 0;
