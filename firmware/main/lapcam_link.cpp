@@ -7,6 +7,10 @@
 //    API with the password kept in NVS, fetches /api/snapshot.jpg (1280x720, about 80 kB) and
 //    shrinks it while it arrives to 1/8 (160x90, grey), which goes to the phone row by row
 //    (BLE live kind 'p'): enough to see where the camera points and which way up it is.
+//  - Recording and streaming (the page asks with `cam-state` / `cam-set`): through the same
+//    web API, signed in the same way. Start / stop the SD recording and the YouTube relay, and
+//    whether each starts when the camera boots. What the camera says afterwards goes to the
+//    phone as one small JSON of our own ("dongle-cam-state", BLE live kind 'c').
 // The dongle sends nothing but these, to an address the phone names.
 
 #include <atomic>
@@ -14,6 +18,7 @@
 #include <cstring>
 
 #include "app.h"
+#include "cam_json.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
 #include "esp_random.h"
@@ -52,6 +57,16 @@ static char shotIp[20];              // "" = none asked for. Guarded by `lock`.
 static char session[80];             // the camera's session cookie value, and whose it is
 static char sessionIp[20];
 
+// The recording / streaming request being worked on, in a task of its own (stopping the relay
+// can take most of a minute, and the beacons must keep coming through meanwhile). One at a
+// time, and never together with a picture: both use `session`. Guarded by `lock`.
+static struct {
+  bool active;
+  char ip[20];
+  char key[12];  // "" = only tell the state; else rec, rec-auto, live or live-auto
+  bool on;
+} ctl;
+
 static bool loadPassword(char* out, size_t size) {
   nvs_handle_t h;
   out[0] = '\0';
@@ -82,10 +97,10 @@ const char* app::camShot(const char* ip) {
     return "usage: cam-shot <ip>";
   }
   xSemaphoreTake(lock, portMAX_DELAY);
-  const bool busy = shotIp[0] != '\0';
-  if (!busy) strlcpy(shotIp, ip, sizeof(shotIp));
+  const char* err = shotIp[0] ? "busy with the last picture" : ctl.active ? "busy with the camera" : nullptr;
+  if (!err) strlcpy(shotIp, ip, sizeof(shotIp));
   xSemaphoreGive(lock);
-  return busy ? "busy with the last picture" : nullptr;
+  return err;
 }
 
 static esp_err_t onLoginEvent(esp_http_client_event_t* e) {
@@ -241,6 +256,232 @@ static void takeShot(const char* ip) {
     if (!err) err = fetchShot(ip, expired);
   }
   if (err) app::reply("ERR %s", err);
+}
+
+// ---------------------------------------------------------------------------
+// Recording and streaming (lapcam device/lapcam: record.go, relay.go, recordings.go)
+
+// The answer to one API request: its beginning (all of it, when it is small), and whether
+// "settings":{"autostart": went by.
+struct ApiAnswer {
+  char text[2048];
+  size_t len;
+  camjson::AutostartScan scan;
+  bool scanOnly;  // stop reading once the scan has its value (a long list of recordings)
+};
+
+// One request with the session cookie (`post`: the JSON to send, nullptr = GET). Returns the
+// HTTP status, or -1 when the camera cannot be reached or does not answer in time.
+static int apiRequest(const char* ip, const char* path, const char* post, int timeoutMs, ApiAnswer& a) {
+  a.len = 0;
+  a.text[0] = '\0';
+  a.scan = {};
+  char url[72], cookie[100];
+  snprintf(url, sizeof(url), "http://%s%s", ip, path);
+  snprintf(cookie, sizeof(cookie), "lapcam_session=%s", session);
+  esp_http_client_config_t cfg = {};
+  cfg.url = url;
+  cfg.method = post ? HTTP_METHOD_POST : HTTP_METHOD_GET;
+  cfg.timeout_ms = timeoutMs;
+  esp_http_client_handle_t c = esp_http_client_init(&cfg);
+  if (!c) return -1;
+  esp_http_client_set_header(c, "Cookie", cookie);
+  if (post) esp_http_client_set_header(c, "Content-Type", "application/json");  // lapcam refuses a POST without it
+  const int postLen = post ? strlen(post) : 0;
+  int status = -1;
+  if (esp_http_client_open(c, postLen) == ESP_OK && (!postLen || esp_http_client_write(c, post, postLen) == postLen) &&
+      esp_http_client_fetch_headers(c) >= 0) {
+    status = esp_http_client_get_status_code(c);
+    char buf[256];
+    int n;
+    while ((n = esp_http_client_read(c, buf, sizeof(buf))) > 0) {
+      const size_t room = sizeof(a.text) - 1 - a.len;
+      const size_t keep = static_cast<size_t>(n) < room ? n : room;
+      memcpy(a.text + a.len, buf, keep);
+      a.len += keep;
+      a.text[a.len] = '\0';
+      a.scan.feed(buf, n);
+      if (a.scanOnly && a.scan.value >= 0) break;
+    }
+  }
+  esp_http_client_close(c);
+  esp_http_client_cleanup(c);
+  return status > 0 ? status : -1;
+}
+
+// The same, signing in first when there is no session for this camera or it has run out.
+// Returns an error message (in `err` when it is the camera's own words), or nullptr on a 200.
+static const char* api(const char* ip, const char* path, const char* post, int timeoutMs, ApiAnswer& a, char* err,
+                       size_t errSize) {
+  if (!session[0] || strcmp(sessionIp, ip) != 0) {
+    if (const char* e = signIn(ip)) return e;
+  }
+  int status = apiRequest(ip, path, post, timeoutMs, a);
+  if (status == 401) {
+    if (const char* e = signIn(ip)) return e;
+    status = apiRequest(ip, path, post, timeoutMs, a);
+  }
+  if (status == 200) return nullptr;
+  if (status < 0) return post ? "the camera did not answer in time" : "cannot reach the camera";
+  char said[120];
+  if (camjson::errorText(a.text, said, sizeof(said))) {
+    snprintf(err, errSize, "camera: %s", said);
+  } else {
+    snprintf(err, errSize, "the camera answered %d", status);
+  }
+  return err;
+}
+
+// What the page shows. -1: not known.
+struct CamState {
+  int rec = -1, recAuto = -1, sd = -1;
+  int live = -1, liveAuto = -1, liveConfigured = -1;
+};
+
+// Does what was asked. Fills in what the camera's answer tells.
+static const char* camApply(const char* ip, const char* key, bool on, ApiAnswer& a, CamState& st, char* err, size_t errSize) {
+  if (strcmp(key, "rec") == 0) {
+    // lapcam waits up to 2 s for prudynt to start / end the file, and tells what it saw
+    if (const char* e = api(ip, "/api/record", on ? "{\"op\":\"start\"}" : "{\"op\":\"stop\"}", 15000, a, err, errSize)) return e;
+    st.rec = camjson::boolIn(camjson::whole(a.text), "\"active\":");
+    if (st.rec >= 0 && st.rec != (on ? 1 : 0)) return on ? "the recording did not start" : "the recording did not stop";
+    return nullptr;
+  }
+  if (strcmp(key, "rec-auto") == 0) {
+    const char* body = on ? "{\"autostart\":true}" : "{\"autostart\":false}";
+    if (const char* e = api(ip, "/api/recordings/settings", body, 15000, a, err, errSize)) return e;
+    st.recAuto = a.scan.value >= 0 ? a.scan.value : on;  // the answer holds the settings as they are now
+    return nullptr;
+  }
+  if (strcmp(key, "live") == 0) {
+    // Stopping waits for the relay to end its ffmpeg: some 15 s as a rule, 50 s at the worst
+    if (const char* e = api(ip, "/api/relay", on ? "{\"op\":\"start\"}" : "{\"op\":\"stop\"}", 70000, a, err, errSize)) return e;
+    st.live = on;
+    return nullptr;
+  }
+  if (const char* e = api(ip, "/api/relay", on ? "{\"op\":\"enable\"}" : "{\"op\":\"disable\"}", 20000, a, err, errSize)) return e;
+  st.liveAuto = on;
+  return nullptr;
+}
+
+// Asks the camera how things are; what `st` already holds (from camApply) stays.
+static const char* camRead(const char* ip, bool withRecAuto, ApiAnswer& a, CamState& st, char* err, size_t errSize) {
+  // lapcam answers /api/status with what it collected last, up to 20 s ago when nobody was
+  // looking, and collects anew because of the question: the second answer is the fresh one.
+  if (const char* e = api(ip, "/api/status", nullptr, 10000, a, err, errSize)) return e;
+  vTaskDelay(pdMS_TO_TICKS(1500));
+  if (const char* e = api(ip, "/api/status", nullptr, 10000, a, err, errSize)) return e;
+  const camjson::Span relay = camjson::section(a.text, "\"relay\":{");
+  const camjson::Span rec = camjson::section(a.text, "\"recording\":{");
+  if (!relay.begin || !rec.begin) return "this lapcam does not tell its recording and streaming state";
+  if (st.live < 0) st.live = camjson::boolIn(relay, "\"running\":");
+  if (st.liveAuto < 0) st.liveAuto = camjson::boolIn(relay, "\"autostart\":");
+  st.liveConfigured = camjson::boolIn(relay, "\"configured\":");
+  if (st.rec < 0) st.rec = camjson::boolIn(rec, "\"active\":");
+  st.sd = camjson::boolIn(rec, "\"sd_mounted\":");
+  if (withRecAuto && st.recAuto < 0) {
+    // Only /api/recordings tells it, after the list of every file on the card. When that does
+    // not work (a card that cannot be listed, too slow), the rest is still worth telling: it
+    // stays unknown, and the page shows it so.
+    a.scanOnly = true;
+    const char* e = api(ip, "/api/recordings", nullptr, 20000, a, err, errSize);
+    a.scanOnly = false;
+    if (e) {
+      ESP_LOGW(TAG, "recording at boot not known: %s", e);
+    } else {
+      st.recAuto = a.scan.value;
+    }
+  }
+  return nullptr;
+}
+
+// To the phone, trying again for a moment while the notification queue is full.
+static bool toPhone(const char* buf, size_t len) {
+  for (int tries = 0; tries <= kAnswerRetries; tries++) {
+    if (app::bleLive('c', buf, len)) return true;
+    vTaskDelay(pdMS_TO_TICKS(25));
+  }
+  return false;
+}
+
+static void ctlTask(void*) {
+  static ApiAnswer answer;  // one task at a time (ctl.active)
+  char ip[sizeof(ctl.ip)], key[sizeof(ctl.key)];
+  xSemaphoreTake(lock, portMAX_DELAY);
+  strlcpy(ip, ctl.ip, sizeof(ip));
+  strlcpy(key, ctl.key, sizeof(key));
+  const bool on = ctl.on;
+  xSemaphoreGive(lock);
+
+  answer.scanOnly = false;
+  CamState st;
+  char errA[140], errB[140];
+  const char* err = key[0] ? camApply(ip, key, on, answer, st, errA, sizeof(errA)) : nullptr;
+  // After a refusal the state is still worth telling (the button shows what is, not what was
+  // asked); not when the camera could not be reached or signed in to at all.
+  const bool reached = !err || err == errA || strncmp(err, "the recording", 13) == 0;
+  const char* readErr = reached ? camRead(ip, !key[0], answer, st, errB, sizeof(errB)) : nullptr;
+  if (!err) err = readErr;
+  // lapcam's answer to the start / stop could not be read (cut short): what it says now decides
+  if (!err && strcmp(key, "rec") == 0 && st.rec >= 0 && st.rec != (on ? 1 : 0)) {
+    err = on ? "the recording did not start" : "the recording did not stop";
+  }
+  // "cam-ctl:" tells the page that the line is about this request, not another command's
+  if (err) app::reply("ERR cam-ctl: %s", err);
+  if (reached && !readErr) {
+    char json[200];
+    int n = snprintf(json, sizeof(json), "{\"type\":\"dongle-cam-state\",\"ip\":\"%s\"", ip);
+    const struct { const char* name; int value; } members[] = {
+        {"rec", st.rec}, {"rec_auto", st.recAuto}, {"sd", st.sd},
+        {"live", st.live}, {"live_auto", st.liveAuto}, {"live_configured", st.liveConfigured}};
+    for (const auto& m : members) {
+      if (m.value >= 0) n += snprintf(json + n, sizeof(json) - n, ",\"%s\":%s", m.name, m.value ? "true" : "false");
+    }
+    n += snprintf(json + n, sizeof(json) - n, "}");
+    if (!toPhone(json, n)) ESP_LOGW(TAG, "the camera's state did not reach the phone");
+    if (!err) app::reply(key[0] ? "OK camera set" : "OK camera state");
+  }
+  xSemaphoreTake(lock, portMAX_DELAY);
+  ctl.active = false;
+  xSemaphoreGive(lock);
+  vTaskDelete(nullptr);
+}
+
+// Queues a request (`key` "" = only tell the state). Returns an error message, or nullptr.
+static const char* ctlStart(const char* ip, const char* key, bool on) {
+  ip4_addr_t addr;
+  if (strlen(ip) >= sizeof(ctl.ip) || !ip4addr_aton(ip, &addr) || addr.addr == 0 || addr.addr == IPADDR_BROADCAST) {
+    return "not a camera's address";
+  }
+  xSemaphoreTake(lock, portMAX_DELAY);
+  const char* err = ctl.active ? "busy with the camera" : shotIp[0] ? "busy with the last picture" : nullptr;
+  if (!err) {
+    strlcpy(ctl.ip, ip, sizeof(ctl.ip));
+    strlcpy(ctl.key, key, sizeof(ctl.key));
+    ctl.on = on;
+    ctl.active = true;
+  }
+  xSemaphoreGive(lock);
+  if (!err && xTaskCreate(ctlTask, "lapcam-ctl", 8192, nullptr, 3, nullptr) != pdPASS) {
+    xSemaphoreTake(lock, portMAX_DELAY);
+    ctl.active = false;
+    xSemaphoreGive(lock);
+    err = "out of memory";
+  }
+  return err;
+}
+
+const char* app::camState(const char* ip) { return ctlStart(ip, "", false); }
+
+// "<ip> <rec|rec-auto|live|live-auto>=<on|off>"
+const char* app::camSet(const char* args) {
+  static const char kUsage[] = "usage: cam-set <ip> <rec|rec-auto|live|live-auto>=<on|off>";
+  char ip[20], key[12], value[4];
+  if (sscanf(args, "%19s %11[a-z-]=%3[a-z]", ip, key, value) != 3) return kUsage;
+  if (strcmp(key, "rec") != 0 && strcmp(key, "rec-auto") != 0 && strcmp(key, "live") != 0 && strcmp(key, "live-auto") != 0) return kUsage;
+  const bool on = strcmp(value, "on") == 0;
+  if (!on && strcmp(value, "off") != 0) return kUsage;
+  return ctlStart(ip, key, on);
 }
 
 // ---------------------------------------------------------------------------

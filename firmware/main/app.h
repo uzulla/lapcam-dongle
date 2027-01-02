@@ -56,6 +56,14 @@ const char* camImage(const char* args);
 // a camera sees now, sent to the phone row by row (BLE live kind 'p').
 const char* camPassword(const char* password);
 const char* camShot(const char* ip);
+// A camera's SD recording and YouTube streaming, through its web API (the same password):
+// camState asks how things are, camSet ("<ip> <rec|rec-auto|live|live-auto>=<on|off>") starts or
+// stops one, or sets whether it starts when the camera boots, and then asks. The state goes to
+// the phone as {"type":"dongle-cam-state","ip":..,"rec":..,"rec_auto":..,"sd":..,"live":..,
+// "live_auto":..,"live_configured":..} (BLE live kind 'c'; a member is left out when unknown),
+// followed by an "OK camera ..." line; an "ERR cam-ctl: ..." line when it did not work.
+const char* camState(const char* ip);
+const char* camSet(const char* args);
 
 void obdStart();
 ObdStatus obdStatus();

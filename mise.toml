@@ -20,11 +20,11 @@ rsync -a --delete tools/ $BUILD_HOST:lapcam-dongle/tools/
 """
 
 [tasks."fw:test"]
-description = "Host unit tests (RaceBox parser, OBD poller) on $BUILD_HOST"
+description = "Host unit tests (RaceBox parser, OBD poller, lapcam API answers) on $BUILD_HOST"
 depends = ["fw:sync"]
 run = """
 ssh $BUILD_HOST ". $IDF_EXPORT >/dev/null 2>&1; cd ~/lapcam-dongle && cmake -S test/host -B test/host/build >/dev/null \
-  && cmake --build test/host/build && test/host/build/test_racebox && test/host/build/test_obd"
+  && cmake --build test/host/build && test/host/build/test_racebox && test/host/build/test_obd && test/host/build/test_cam"
 """
 
 [tasks."fw:build"]
